@@ -1,0 +1,1559 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NextPrintShare Client v2.0</title>
+  <style>
+    :root {
+      --bg: #F7F5F0;
+      --surface: #FFFFFF;
+      --surface-muted: #EFECE5;
+      --border: #E2DDD3;
+      --border-strong: #C9C2B6;
+      --text: #1C1917;
+      --text-muted: #57534E;
+      --primary: #C43E1F;
+      --primary-hover: #A83318;
+      --primary-soft: #FBF0EC;
+      --primary-text: #B5381B;
+      --success: #166534;
+      --success-soft: #ECFDF3;
+      --danger: #991B1B;
+      --danger-soft: #FEE2E2;
+      --warning: #92400E;
+      --warning-soft: #FEF3C7;
+      --radius: 8px;
+      --radius-sm: 6px;
+      --shadow: none;
+    }
+
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #141210;
+        --surface: #1C1917;
+        --surface-muted: #26221F;
+        --border: #2F2A26;
+        --border-strong: #443D37;
+        --text: #F5F2EC;
+        --text-muted: #C2BBB2;
+        --primary: #C43E1F;
+        --primary-hover: #D94826;
+        --primary-soft: #2D1A15;
+        --primary-text: #F9B49E;
+        --success: #86EFAC;
+        --success-soft: #14291E;
+        --danger: #FCA5A5;
+        --danger-soft: #2E1515;
+        --warning: #FDE68A;
+        --warning-soft: #2C2111;
+        --shadow: none;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: "Plus Jakarta Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      font-size: 14px;
+      min-height: 100vh;
+    }
+
+    button:not(:disabled),
+    select:not(:disabled),
+    label[for] {
+      cursor: pointer;
+    }
+
+    button:disabled,
+    select:disabled,
+    input:disabled {
+      cursor: not-allowed;
+    }
+
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible {
+      outline: 2px solid var(--primary);
+      outline-offset: 2px;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+      }
+    }
+
+    .client-frame {
+      display: grid;
+      grid-template-columns: 224px minmax(0, 1fr);
+      min-height: 100vh;
+    }
+
+    .client-rail {
+      background: var(--surface);
+      border-right: 1px solid var(--border);
+      padding: 16px 12px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 16px;
+      position: sticky;
+      top: 0;
+      height: 100vh;
+    }
+
+    .app-shell {
+      min-width: 0;
+      padding: 18px 22px 28px;
+      max-width: 1120px;
+      width: 100%;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-icon {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--radius-sm);
+      background: var(--primary);
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .brand h1 {
+      font-size: 16px;
+      font-weight: 800;
+      letter-spacing: -0.01em;
+    }
+
+    .brand p {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 6px 11px;
+      border-radius: var(--radius-sm);
+      font-size: 12px;
+      font-weight: 600;
+      background: var(--surface);
+      color: var(--text-muted);
+      border: 1px solid var(--border);
+    }
+
+    .status-pill.connected {
+      background: var(--success-soft);
+      color: var(--success);
+      border-color: transparent;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: currentColor;
+    }
+
+    .rail-group-label {
+      font-size: 11px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      padding: 0 8px 6px;
+    }
+
+    .tabs {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .tab-btn {
+      border: none;
+      border-left: 3px solid transparent;
+      background: transparent;
+      color: var(--text-muted);
+      padding: 10px 10px;
+      border-radius: var(--radius-sm);
+      font-size: 13px;
+      font-weight: 600;
+      text-align: left;
+      min-height: 42px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      transition: background 0.15s, color 0.15s;
+    }
+
+    .tab-btn:hover {
+      background: var(--surface-muted);
+      color: var(--text);
+    }
+
+    .tab-btn.active {
+      background: var(--primary-soft);
+      border-left-color: var(--primary);
+      color: var(--primary-text);
+      font-weight: 700;
+    }
+
+    @media (max-width: 819px) {
+      .client-frame {
+        grid-template-columns: 1fr;
+      }
+      .client-rail {
+        position: static;
+        height: auto;
+        border-right: none;
+        border-bottom: 1px solid var(--border);
+        padding: 12px 16px;
+      }
+      .tabs {
+        flex-direction: row;
+        flex-wrap: wrap;
+      }
+      .tab-btn {
+        border-left: none;
+        border-bottom: 2px solid transparent;
+      }
+      .tab-btn.active {
+        border-bottom-color: var(--primary);
+      }
+      .app-shell {
+        padding: 16px;
+      }
+    }
+
+    .tab-panel {
+      display: none;
+    }
+
+    .tab-panel.active {
+      display: block;
+    }
+
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 18px;
+      align-items: start;
+    }
+
+    @media (max-width: 800px) {
+      .grid-2 {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+      box-shadow: var(--shadow);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 14px;
+    }
+
+    .card-title {
+      font-size: 15px;
+      font-weight: 700;
+    }
+
+    .card-subtitle {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--surface-muted);
+    }
+
+    .btn:disabled {
+      opacity: 0.55;
+      cursor: not-allowed;
+    }
+
+    .btn-primary {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: #ffffff;
+    }
+
+    .btn-primary:hover:not(:disabled) {
+      background: var(--primary-hover);
+      border-color: var(--primary-hover);
+    }
+
+    .btn-danger {
+      background: var(--danger-soft);
+      border-color: transparent;
+      color: var(--danger);
+    }
+
+    .btn-danger:hover:not(:disabled) {
+      opacity: 0.9;
+    }
+
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 12px;
+      border-radius: 6px;
+    }
+
+    .list {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .list-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+    }
+
+    .list-item.selected {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .list-item-main {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .list-item-title {
+      font-weight: 600;
+      font-size: 13px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .list-item-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      word-break: break-all;
+      margin-top: 2px;
+    }
+
+    .list-item-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: var(--surface-muted);
+      color: var(--text-muted);
+    }
+
+    .badge.ok {
+      background: var(--success-soft);
+      color: var(--success);
+    }
+
+    .badge.warn {
+      background: var(--warning-soft);
+      color: var(--warning);
+    }
+
+    .badge.danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+
+    .form-group {
+      margin-bottom: 12px;
+    }
+
+    .form-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 10px;
+    }
+
+    label {
+      display: block;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+      margin-bottom: 5px;
+    }
+
+    input, select {
+      width: 100%;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      font-family: inherit;
+      outline: none;
+    }
+
+    input:focus, select:focus {
+      border-color: var(--primary);
+    }
+
+    .sub-tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 12px;
+    }
+
+    .sub-tab-btn {
+      flex: 1;
+      padding: 7px 10px;
+      font-size: 12px;
+      font-weight: 600;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .sub-tab-btn.active {
+      background: var(--primary-soft);
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+
+    .empty-state {
+      text-align: center;
+      padding: 22px 14px;
+      color: var(--text-muted);
+      font-size: 13px;
+      border: 1px dashed var(--border);
+      border-radius: 10px;
+    }
+
+    .dropzone {
+      border: 2px dashed var(--border);
+      border-radius: 12px;
+      padding: 28px 20px;
+      text-align: center;
+      background: var(--bg);
+      cursor: pointer;
+      transition: border-color 0.15s, background 0.15s;
+      margin-bottom: 16px;
+    }
+
+    .dropzone.dragover {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .dropzone-title {
+      font-weight: 700;
+      font-size: 14px;
+      margin-top: 8px;
+    }
+
+    .dropzone-sub {
+      font-size: 12px;
+      color: var(--text-muted);
+      margin-top: 4px;
+    }
+
+    .selected-file-bar {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 12px;
+      background: var(--primary-soft);
+      border: 1px solid var(--primary);
+      border-radius: 10px;
+      margin-bottom: 14px;
+    }
+
+    .selected-file-bar.visible {
+      display: flex;
+    }
+
+    .alert {
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      margin-bottom: 14px;
+      display: none;
+    }
+
+    .alert.visible {
+      display: block;
+    }
+
+    .alert.info {
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    .alert.success {
+      background: var(--success-soft);
+      color: var(--success);
+    }
+
+    .alert.error {
+      background: var(--danger-soft);
+      color: var(--danger);
+    }
+
+    .code-inline {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: var(--surface-muted);
+      padding: 2px 6px;
+      border-radius: 4px;
+      word-break: break-all;
+    }
+  </style>
+</head>
+<body>
+  <div class="client-frame">
+    <aside class="client-rail">
+      <div>
+        <div class="brand" style="margin-bottom:18px;">
+          <div class="brand-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="6 9 6 2 18 2 18 9"></polyline>
+              <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path>
+              <rect x="6" y="14" width="12" height="8"></rect>
+            </svg>
+          </div>
+          <div>
+            <h1>NextPrintShare</h1>
+            <p>Client <span id="appVersion">v2.0.0</span></p>
+          </div>
+        </div>
+
+        <div class="rail-group-label">Workspace</div>
+        <div class="tabs">
+          <button type="button" class="tab-btn active" data-tab="hosts">Host &amp; Koneksi</button>
+          <button type="button" class="tab-btn" data-tab="quickdrop">Cetak Cepat (Quick Drop)</button>
+        </div>
+      </div>
+
+      <div style="font-size:11.5px; color:var(--text-muted); border-top:1px solid var(--border); padding-top:12px;">
+        WiFi mDNS &amp; Wasmer Bridge Online Relay
+      </div>
+    </aside>
+
+    <div class="app-shell">
+      <header class="header">
+        <div>
+          <h2 style="font-size:15px; font-weight:700;">Kontrol Klien &amp; Printer Virtual</h2>
+          <p style="font-size:12px; color:var(--text-muted);">Hubungkan PC client ke server cetak WiFi lokal atau link online</p>
+        </div>
+
+        <div class="header-actions">
+          <span id="connectionPill" class="status-pill">
+            <span class="status-dot"></span>
+            <span id="connectionLabel">Belum terhubung</span>
+          </span>
+          <button type="button" id="openWebBtn" class="btn btn-sm" disabled>Buka Web App</button>
+        </div>
+      </header>
+
+      <div id="globalAlert" class="alert"></div>
+
+    <section id="tab-hosts" class="tab-panel active">
+      <div class="grid-2">
+        <div class="stack">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Host Ditemukan di WiFi Lokal</div>
+                <div class="card-subtitle">Deteksi otomatis melalui mDNS / Bonjour</div>
+              </div>
+              <button id="refreshDiscoveryBtn" class="btn btn-sm">Segarkan</button>
+            </div>
+            <div id="discoveredList" class="list">
+              <div class="empty-state">Memindai jaringan lokal...</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Akses Online (Wasmer Bridge)</div>
+                <div class="card-subtitle">Deteksi status PC Host jarak jauh lewat internet</div>
+              </div>
+              <button id="checkBridgeBtn" class="btn btn-sm">Cek Online</button>
+            </div>
+            <div class="form-group" style="display:flex; gap:8px; align-items:center;">
+              <input id="bridgeUrlInput" type="text" value="https://nextprintshare-bridge.wasmer.app" placeholder="https://nama-app.wasmer.app" />
+            </div>
+            <div id="bridgeHostList" class="list">
+              <div class="empty-state">Memeriksa status PC Host di Wasmer Bridge...</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Host Tersimpan</div>
+                <div class="card-subtitle">Riwayat koneksi WiFi &amp; link online</div>
+              </div>
+            </div>
+            <div id="savedList" class="list">
+              <div class="empty-state">Belum ada host yang tersimpan.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="stack">
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Hubungkan ke Host</div>
+                <div class="card-subtitle">Masukkan IP lokal atau link online NextPrintShare</div>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="serverUrlInput">Alamat Server Host (HTTP/HTTPS)</label>
+              <input id="serverUrlInput" type="text" placeholder="Contoh: http://192.168.1.10:54321 atau https://nama-app.wasmer.app" />
+            </div>
+
+            <div class="sub-tabs">
+              <button class="sub-tab-btn active" data-auth="pin">Pairing PIN (6 Digit)</button>
+              <button class="sub-tab-btn" data-auth="password">Akun Username &amp; Sandi</button>
+            </div>
+
+            <div id="authPinBox">
+              <div class="form-group">
+                <label for="pinInput">Kode PIN Pairing dari Host</label>
+                <input id="pinInput" type="text" maxlength="10" placeholder="Masukkan 6 digit kode PIN" />
+              </div>
+              <button id="connectPinBtn" class="btn btn-primary" style="width:100%;">Hubungkan dengan PIN</button>
+            </div>
+
+            <div id="authPasswordBox" style="display:none;">
+              <div class="form-row">
+                <div class="form-group">
+                  <label for="usernameInput">Username</label>
+                  <input id="usernameInput" type="text" placeholder="admin / user" />
+                </div>
+                <div class="form-group">
+                  <label for="passwordInput">Kata Sandi</label>
+                  <input id="passwordInput" type="password" placeholder="Kata sandi akun" />
+                </div>
+              </div>
+              <button id="connectPasswordBtn" class="btn btn-primary" style="width:100%;">Masuk &amp; Simpan Koneksi</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <div>
+                <div class="card-title">Printer Virtual OS (IPP)</div>
+                <div class="card-subtitle">Agar bisa langsung Print dari Word, Chrome, Excel, atau PDF viewer</div>
+              </div>
+            </div>
+
+            <div class="form-group">
+              <label for="virtualPrinterName">Nama Printer di OS</label>
+              <input id="virtualPrinterName" type="text" value="NextPrintShare Virtual Printer" />
+            </div>
+
+            <div class="form-group" id="virtualPrinterTargetGroup" style="display:none;">
+              <label for="virtualPrinterTargetSelect">Printer Tujuan di PC Host (Saat Online Relay)</label>
+              <select id="virtualPrinterTargetSelect">
+                <option value="">Otomatis (Default Host)</option>
+              </select>
+            </div>
+
+            <p style="font-size:12px; color:var(--text-muted); margin-bottom:12px;">
+              Target IPP: <span id="ippTargetPreview" class="code-inline">Pilih host terlebih dahulu</span>
+            </p>
+
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              <button type="button" id="installVirtualBtn" class="btn btn-primary" disabled>Pasang Printer Virtual</button>
+              <button type="button" id="clearQueueBtn" class="btn">Bersihkan Antrean Error</button>
+              <button type="button" id="removeVirtualBtn" class="btn btn-danger">Hapus Printer Virtual</button>
+            </div>
+
+            <div id="relayPortWarning" class="alert error" style="margin-top:12px; margin-bottom:0;"></div>
+
+            <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+              <div style="font-size:12px; font-weight:700; color:var(--text-muted); margin-bottom:8px;">Log Cetak Virtual Terbaru</div>
+              <div id="relayLogList" class="list" style="max-height:170px; overflow-y:auto;">
+                <div class="empty-state" style="padding:12px;">Belum ada aktivitas cetak dari Printer Virtual di sesi ini.</div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-quickdrop" class="tab-panel">
+      <div class="card" style="max-width:740px; margin:0 auto;">
+        <div class="card-header">
+          <div>
+            <div class="card-title">Cetak Cepat (Quick Drop)</div>
+            <div class="card-subtitle">Kirim PDF, gambar, atau DOCX langsung ke host aktif melalui WiFi atau link online</div>
+          </div>
+          <button id="refreshPrintersBtn" class="btn btn-sm">Muat Ulang Printer</button>
+        </div>
+
+        <div id="dropzone" class="dropzone">
+          <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="color:var(--primary);">
+            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+            <polyline points="17 8 12 3 7 8"></polyline>
+            <line x1="12" y1="3" x2="12" y2="15"></line>
+          </svg>
+          <div class="dropzone-title">Tarik dan lepas file ke sini, atau klik untuk memilih file</div>
+          <div class="dropzone-sub">Mendukung PDF, Word (DOCX/DOC/RTF/ODT), Excel (XLSX/XLS/CSV), PowerPoint (PPTX/PPT), Gambar, dan Teks</div>
+        </div>
+
+        <div id="selectedFileBar" class="selected-file-bar">
+          <div>
+            <div id="selectedFileName" style="font-weight:700; font-size:13px;">-</div>
+            <div id="selectedFileSize" style="font-size:12px; color:var(--text-muted);">-</div>
+          </div>
+          <button id="clearFileBtn" class="btn btn-sm">Ganti File</button>
+        </div>
+
+        <div class="form-group">
+          <label for="printerSelect">Pilih Printer Tujuan</label>
+          <select id="printerSelect">
+            <option value="">Hubungkan host terlebih dahulu...</option>
+          </select>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="copiesInput">Jumlah Salinan</label>
+            <input id="copiesInput" type="number" min="1" max="100" value="1" />
+          </div>
+          <div class="form-group">
+            <label for="colorModeSelect">Mode Warna</label>
+            <select id="colorModeSelect">
+              <option value="color">Berwarna</option>
+              <option value="monochrome">Hitam Putih</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="paperSizeSelect">Ukuran Kertas</label>
+            <select id="paperSizeSelect">
+              <option value="A4">A4</option>
+              <option value="Letter">Letter</option>
+              <option value="Legal">Legal</option>
+              <option value="F4">F4</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label for="orientationSelect">Orientasi</label>
+            <select id="orientationSelect">
+              <option value="portrait">Tegak (Portrait)</option>
+              <option value="landscape">Mendatar (Landscape)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="duplexSelect">Cetak Bolak-Balik (Duplex)</label>
+          <select id="duplexSelect">
+            <option value="simplex">Satu Sisi</option>
+            <option value="duplex_long">Bolak-Balik (Sisi Panjang)</option>
+            <option value="duplex_short">Bolak-Balik (Sisi Pendek)</option>
+          </select>
+        </div>
+
+        <button id="quickPrintBtn" class="btn btn-primary" style="width:100%; padding:11px 16px;" disabled>
+          Kirim Dokumen &amp; Cetak Sekarang
+        </button>
+      </div>
+    </section>
+  </div>
+  </div>
+
+  <script>
+    const state = {
+      discovered: [],
+      bridgeHosts: [],
+      bridgeOrigin: 'https://nextprintshare-bridge.wasmer.app',
+      savedHosts: [],
+      activeUrl: null,
+      printers: [],
+      selectedFile: null,
+      authMode: 'pin',
+      relayInfo: { active: true, port: 54322, url: 'http://127.0.0.1:54322/ipp/print' },
+      relayLogs: [],
+    };
+
+    const $ = (id) => document.getElementById(id);
+
+    function showAlert(message, type = 'info') {
+      const box = $('globalAlert');
+      box.textContent = message;
+      box.className = `alert visible ${type}`;
+    }
+
+    function hideAlert() {
+      const box = $('globalAlert');
+      box.className = 'alert';
+    }
+
+    function getActiveHostObj() {
+      if (!state.activeUrl) return null;
+      return (
+        state.savedHosts.find((h) => h.url === state.activeUrl) ||
+        state.discovered.find((h) => h.url === state.activeUrl) ||
+        null
+      );
+    }
+
+    function parseHostAndPort(urlStr) {
+      try {
+        const u = new URL(urlStr);
+        return {
+          protocol: u.protocol,
+          host: u.hostname,
+          port: u.port ? Number(u.port) : (u.protocol === 'https:' ? 443 : 80),
+        };
+      } catch {
+        return null;
+      }
+    }
+
+    function updateHeaderAndTargets() {
+      const active = getActiveHostObj();
+      const pill = $('connectionPill');
+      const label = $('connectionLabel');
+      const openWebBtn = $('openWebBtn');
+      const installVirtualBtn = $('installVirtualBtn');
+      const ippPreview = $('ippTargetPreview');
+
+      if (active) {
+        const hasValidToken = Boolean(active.token) && !active.tokenExpired;
+        pill.className = hasValidToken ? 'status-pill connected' : 'status-pill';
+        label.textContent = active.tokenExpired
+          ? `Sesi Habis: ${active.name || active.url}`
+          : hasValidToken
+            ? `Terhubung: ${active.name || active.url}`
+            : `Dipilih (perlu login): ${active.name || active.url}`;
+        openWebBtn.disabled = false;
+        $('serverUrlInput').value = active.url;
+
+        if (active.tokenExpired) {
+          showAlert(`Sesi login untuk "${active.name || active.url}" telah habis. Silakan login ulang dengan PIN atau Username & Sandi.`, 'error');
+        }
+
+        const parsed = parseHostAndPort(active.url);
+        if (parsed && parsed.protocol === 'http:') {
+          ippPreview.textContent = `http://${parsed.host}:${parsed.port}/ipp/print`;
+          installVirtualBtn.disabled = false;
+          $('virtualPrinterTargetGroup').style.display = 'none';
+        } else if (parsed) {
+          ippPreview.textContent = hasValidToken
+            ? `${state.relayInfo.url} (Relay Online -> ${active.name || active.url})`
+            : 'Login dengan PIN/Akun dulu untuk mengaktifkan Relay Printer Virtual Online';
+          installVirtualBtn.disabled = !hasValidToken;
+          $('virtualPrinterTargetGroup').style.display = hasValidToken ? 'block' : 'none';
+        }
+      } else {
+        pill.className = 'status-pill';
+        label.textContent = 'Belum terhubung';
+        openWebBtn.disabled = true;
+        installVirtualBtn.disabled = true;
+        $('virtualPrinterTargetGroup').style.display = 'none';
+        ippPreview.textContent = 'Pilih host terlebih dahulu';
+      }
+
+      updateQuickPrintButton();
+    }
+
+    function updateQuickPrintButton() {
+      const active = getActiveHostObj();
+      const printerId = $('printerSelect').value;
+      const canPrint = Boolean(active && active.token && !active.tokenExpired && state.selectedFile && printerId);
+      $('quickPrintBtn').disabled = !canPrint;
+    }
+
+    function renderRelayLogs() {
+      const container = $('relayLogList');
+      if (!state.relayLogs || state.relayLogs.length === 0) {
+        container.innerHTML = '<div class="empty-state" style="padding:12px;">Belum ada aktivitas cetak dari Printer Virtual di sesi ini.</div>';
+        return;
+      }
+      container.innerHTML = '';
+      for (const item of state.relayLogs.slice(0, 15)) {
+        const row = document.createElement('div');
+        row.className = 'list-item';
+        row.style.padding = '8px 10px';
+        const main = document.createElement('div');
+        main.className = 'list-item-main';
+        const title = document.createElement('div');
+        title.className = 'list-item-title';
+        title.textContent = item.jobName || 'Dokumen';
+        const badge = document.createElement('span');
+        badge.className = item.status === 'success' ? 'badge ok' : 'badge danger';
+        badge.textContent = item.status === 'success' ? 'Terkirim' : 'Gagal';
+        title.appendChild(badge);
+        const sub = document.createElement('div');
+        sub.className = 'list-item-sub';
+        const tStr = item.time ? new Date(item.time).toLocaleTimeString('id-ID') : '';
+        sub.textContent = `${tStr} - ${item.message || ''}`;
+        main.appendChild(title);
+        main.appendChild(sub);
+        row.appendChild(main);
+        container.appendChild(row);
+      }
+    }
+
+    function renderDiscovered() {
+      const container = $('discoveredList');
+      if (state.discovered.length === 0) {
+        container.innerHTML = '<div class="empty-state">Belum ada server NextPrintShare terdeteksi di WiFi ini. Pastikan Host App aktif di jaringan yang sama atau masukkan alamat server secara manual.</div>';
+        return;
+      }
+
+      container.innerHTML = '';
+      for (const item of state.discovered) {
+        const row = document.createElement('div');
+        row.className = `list-item ${state.activeUrl === item.url ? 'selected' : ''}`;
+
+        const main = document.createElement('div');
+        main.className = 'list-item-main';
+        const title = document.createElement('div');
+        title.className = 'list-item-title';
+        title.textContent = item.name || 'NextPrintShare Host';
+        const badge = document.createElement('span');
+        badge.className = 'badge ok';
+        badge.textContent = 'WiFi LAN';
+        title.appendChild(badge);
+
+        const sub = document.createElement('div');
+        sub.className = 'list-item-sub';
+        sub.textContent = item.url;
+        main.appendChild(title);
+        main.appendChild(sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'list-item-actions';
+
+        const pickBtn = document.createElement('button');
+        pickBtn.className = 'btn btn-sm btn-primary';
+        pickBtn.textContent = 'Pilih';
+        pickBtn.onclick = async () => {
+          $('serverUrlInput').value = item.url;
+          await window.npsClient.saveHost({
+            name: item.name,
+            url: item.url,
+            host: item.host,
+            port: item.port,
+            source: 'mdns',
+          });
+          await loadSavedHosts(item.url);
+          showAlert(`Host ${item.name} dipilih. Silakan hubungkan dengan PIN atau akun jika belum memiliki token.`, 'info');
+        };
+
+        actions.appendChild(pickBtn);
+        row.appendChild(main);
+        row.appendChild(actions);
+        container.appendChild(row);
+      }
+    }
+
+    function renderSavedHosts() {
+      const container = $('savedList');
+      if (state.savedHosts.length === 0) {
+        container.innerHTML = '<div class="empty-state">Belum ada host yang tersimpan.</div>';
+        return;
+      }
+
+      container.innerHTML = '';
+      for (const item of state.savedHosts) {
+        const row = document.createElement('div');
+        row.className = `list-item ${state.activeUrl === item.url ? 'selected' : ''}`;
+
+        const main = document.createElement('div');
+        main.className = 'list-item-main';
+
+        const title = document.createElement('div');
+        title.className = 'list-item-title';
+        title.textContent = item.name || item.url;
+
+        const badge = document.createElement('span');
+        badge.className = item.tokenExpired ? 'badge danger' : item.token ? 'badge ok' : 'badge warn';
+        badge.textContent = item.tokenExpired
+          ? 'Sesi Habis - Login Ulang'
+          : item.token
+            ? `Token Aktif (${item.username || 'User'})`
+            : 'Perlu Login';
+        title.appendChild(badge);
+
+        const modeBadge = document.createElement('span');
+        modeBadge.className = 'badge';
+        modeBadge.textContent = item.bridgeUrl || item.source === 'wasmer-bridge'
+          ? 'Online Bridge'
+          : item.url.startsWith('https:')
+            ? 'Online Link'
+            : 'WiFi LAN';
+        title.appendChild(modeBadge);
+
+        const sub = document.createElement('div');
+        sub.className = 'list-item-sub';
+        sub.textContent = item.url;
+
+        main.appendChild(title);
+        main.appendChild(sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'list-item-actions';
+
+        const useBtn = document.createElement('button');
+        useBtn.className = 'btn btn-sm';
+        useBtn.textContent = state.activeUrl === item.url ? 'Aktif' : 'Gunakan';
+        useBtn.onclick = async () => {
+          await window.npsClient.setActiveHost(item.url);
+          state.activeUrl = item.url;
+          renderDiscovered();
+          renderSavedHosts();
+          updateHeaderAndTargets();
+          if (item.token) {
+            await loadPrinters();
+          }
+        };
+
+        const delBtn = document.createElement('button');
+        delBtn.className = 'btn btn-sm btn-danger';
+        delBtn.textContent = 'Hapus';
+        delBtn.onclick = async () => {
+          await window.npsClient.removeHost(item.url);
+          await loadSavedHosts();
+        };
+
+        actions.appendChild(useBtn);
+        actions.appendChild(delBtn);
+        row.appendChild(main);
+        row.appendChild(actions);
+        container.appendChild(row);
+      }
+    }
+
+    async function loadSavedHosts(preferredActiveUrl) {
+      const store = await window.npsClient.getHosts();
+      state.savedHosts = store.hosts || [];
+      if (preferredActiveUrl) {
+        state.activeUrl = preferredActiveUrl;
+        await window.npsClient.setActiveHost(preferredActiveUrl);
+      } else {
+        state.activeUrl = store.activeUrl || (state.savedHosts[0]?.url ?? null);
+      }
+      renderDiscovered();
+      renderSavedHosts();
+      updateHeaderAndTargets();
+      const active = getActiveHostObj();
+      if (active && active.token) {
+        await loadPrinters();
+      }
+    }
+
+    async function loadPrinters() {
+      const active = getActiveHostObj();
+      const select = $('printerSelect');
+      if (!active || !active.token) {
+        select.innerHTML = '<option value="">Hubungkan host dengan PIN/Akun terlebih dahulu...</option>';
+        updateQuickPrintButton();
+        return;
+      }
+
+      select.innerHTML = '<option value="">Memuat daftar printer...</option>';
+      const res = await window.npsClient.fetchPrinters({ url: active.url, token: active.token });
+      if (!res.success) {
+        select.innerHTML = `<option value="">Gagal memuat printer: ${res.message || 'Unauthorized'}</option>`;
+        updateQuickPrintButton();
+        return;
+      }
+
+      const enabled = (res.printers || []).filter((p) => p.isEnabled !== false);
+      state.printers = enabled;
+      if (enabled.length === 0) {
+        select.innerHTML = '<option value="">Tidak ada printer aktif di host ini</option>';
+        updateQuickPrintButton();
+        return;
+      }
+
+      select.innerHTML = '';
+      const targetSelect = $('virtualPrinterTargetSelect');
+      targetSelect.innerHTML = '<option value="">Otomatis (Default Host)</option>';
+      for (const p of enabled) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = `${p.displayName || p.name} (${p.status === 'idle' ? 'Siap' : p.status})`;
+        if (active.defaultPrinterId ? p.id === active.defaultPrinterId : p.isDefault) opt.selected = true;
+        select.appendChild(opt);
+
+        const targetOpt = document.createElement('option');
+        targetOpt.value = p.id;
+        targetOpt.textContent = p.displayName || p.name;
+        if (active.defaultPrinterId && p.id === active.defaultPrinterId) {
+          targetOpt.selected = true;
+        }
+        targetSelect.appendChild(targetOpt);
+      }
+      updateQuickPrintButton();
+    }
+
+    function renderBridgeHosts(errorMessage) {
+      const container = $('bridgeHostList');
+      if (errorMessage) {
+        container.innerHTML = '';
+        const box = document.createElement('div');
+        box.className = 'empty-state';
+        box.textContent = errorMessage;
+        container.appendChild(box);
+        return;
+      }
+      if (!state.bridgeHosts || state.bridgeHosts.length === 0) {
+        container.innerHTML = '<div class="empty-state">Belum ada PC Host yang terdaftar online di Wasmer Bridge ini. Pastikan PC Host sudah menyalakan Cloudflare Tunnel dan menyimpan URL Wasmer Bridge.</div>';
+        return;
+      }
+
+      container.innerHTML = '';
+      for (const h of state.bridgeHosts) {
+        const permUrl = h.hostId && h.hostId !== 'default'
+          ? `${state.bridgeOrigin}/?host=${encodeURIComponent(h.hostId)}`
+          : state.bridgeOrigin;
+
+        const row = document.createElement('div');
+        row.className = `list-item ${state.activeUrl === permUrl ? 'selected' : ''}`;
+
+        const main = document.createElement('div');
+        main.className = 'list-item-main';
+        const title = document.createElement('div');
+        title.className = 'list-item-title';
+        title.textContent = h.hostName || h.hostId || 'PC Host';
+
+        const statusBadge = document.createElement('span');
+        statusBadge.className = h.online ? 'badge ok' : 'badge warn';
+        statusBadge.textContent = h.online ? 'Online' : 'Offline';
+        title.appendChild(statusBadge);
+
+        const sub = document.createElement('div');
+        sub.className = 'list-item-sub';
+        sub.textContent = `${permUrl}${h.lastSeenAt ? ' - Terakhir: ' + new Date(h.lastSeenAt).toLocaleString('id-ID') : ''}`;
+        main.appendChild(title);
+        main.appendChild(sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'list-item-actions';
+
+        const pickBtn = document.createElement('button');
+        pickBtn.className = 'btn btn-sm btn-primary';
+        pickBtn.textContent = 'Pilih';
+        pickBtn.disabled = !h.online;
+        pickBtn.onclick = async () => {
+          $('serverUrlInput').value = permUrl;
+          const existing = state.savedHosts.find((s) => s.url === permUrl);
+          if (existing && existing.token) {
+            await window.npsClient.setActiveHost(permUrl);
+            await loadSavedHosts(permUrl);
+            showAlert(`Host online "${h.hostName}" dipilih.`, 'success');
+          } else {
+            showAlert(`URL "${permUrl}" diisi. Masukkan PIN atau Username/Sandi Host lalu klik Hubungkan.`, 'info');
+          }
+        };
+
+        actions.appendChild(pickBtn);
+        row.appendChild(main);
+        row.appendChild(actions);
+        container.appendChild(row);
+      }
+    }
+
+    async function checkOnlineBridge(silent = false) {
+      const bridgeUrl = $('bridgeUrlInput').value.trim();
+      if (!bridgeUrl) {
+        renderBridgeHosts('Masukkan URL Wasmer Bridge terlebih dahulu.');
+        return;
+      }
+      if (!silent) {
+        $('checkBridgeBtn').disabled = true;
+        $('bridgeHostList').innerHTML = '<div class="empty-state">Memeriksa Wasmer Bridge...</div>';
+      }
+      const res = await window.npsClient.checkBridge({ bridgeUrl });
+      $('checkBridgeBtn').disabled = false;
+      if (!res.success) {
+        renderBridgeHosts(res.message || 'Gagal memeriksa Wasmer Bridge.');
+        return;
+      }
+      state.bridgeOrigin = res.origin;
+      state.bridgeHosts = res.hosts || [];
+      renderBridgeHosts();
+    }
+
+    function switchTab(tabName) {
+      document.querySelectorAll('.tab-btn').forEach((btn) => {
+        btn.classList.toggle('active', btn.dataset.tab === tabName);
+      });
+      document.querySelectorAll('.tab-panel').forEach((panel) => {
+        panel.classList.toggle('active', panel.id === `tab-${tabName}`);
+      });
+    }
+
+    document.querySelectorAll('.tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+    });
+
+    document.querySelectorAll('.sub-tab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.authMode = btn.dataset.auth;
+        document.querySelectorAll('.sub-tab-btn').forEach((b) => b.classList.toggle('active', b === btn));
+        $('authPinBox').style.display = state.authMode === 'pin' ? 'block' : 'none';
+        $('authPasswordBox').style.display = state.authMode === 'password' ? 'block' : 'none';
+      });
+    });
+
+    $('refreshDiscoveryBtn').addEventListener('click', async () => {
+      state.discovered = [];
+      renderDiscovered();
+      await window.npsClient.discoverHosts();
+    });
+
+    $('checkBridgeBtn').addEventListener('click', () => checkOnlineBridge(false));
+
+    $('virtualPrinterTargetSelect').addEventListener('change', async (e) => {
+      const active = getActiveHostObj();
+      if (!active) return;
+      const printerId = e.target.value;
+      const chosen = state.printers.find((p) => p.id === printerId);
+      await window.npsClient.setDefaultPrinter({
+        url: active.url,
+        printerId: printerId || null,
+        printerName: chosen ? (chosen.displayName || chosen.name) : null,
+      });
+      const store = await window.npsClient.getHosts();
+      state.savedHosts = store.hosts || [];
+      showAlert('Printer tujuan untuk Virtual Printer Online disimpan.', 'success');
+    });
+
+    $('openWebBtn').addEventListener('click', async () => {
+      const active = getActiveHostObj();
+      if (active?.url) {
+        await window.npsClient.openExternal(active.url);
+      }
+    });
+
+    $('connectPinBtn').addEventListener('click', async () => {
+      hideAlert();
+      const url = $('serverUrlInput').value.trim();
+      const pinCode = $('pinInput').value.trim();
+      if (!url || !pinCode) {
+        showAlert('Alamat server dan kode PIN wajib diisi.', 'error');
+        return;
+      }
+      $('connectPinBtn').disabled = true;
+      const res = await window.npsClient.connectPin({ url, pinCode });
+      $('connectPinBtn').disabled = false;
+      if (!res.success) {
+        showAlert(res.message || 'Gagal verifikasi PIN pairing.', 'error');
+        return;
+      }
+      $('pinInput').value = '';
+      await loadSavedHosts(res.host.url);
+      showAlert(`Berhasil terhubung ke ${res.host.name} sebagai ${res.user?.username || 'client'}.`, 'success');
+    });
+
+    $('connectPasswordBtn').addEventListener('click', async () => {
+      hideAlert();
+      const url = $('serverUrlInput').value.trim();
+      const username = $('usernameInput').value.trim();
+      const password = $('passwordInput').value;
+      if (!url || !username || !password) {
+        showAlert('Alamat server, username, dan kata sandi wajib diisi.', 'error');
+        return;
+      }
+      $('connectPasswordBtn').disabled = true;
+      const res = await window.npsClient.connectPassword({ url, username, password });
+      $('connectPasswordBtn').disabled = false;
+      if (!res.success) {
+        showAlert(res.message || 'Gagal login ke host.', 'error');
+        return;
+      }
+      $('passwordInput').value = '';
+      await loadSavedHosts(res.host.url);
+      showAlert(`Berhasil masuk ke ${res.host.name} sebagai ${res.user?.username || username}.`, 'success');
+    });
+
+    $('installVirtualBtn').addEventListener('click', async () => {
+      hideAlert();
+      const active = getActiveHostObj();
+      if (!active) return;
+      const parsed = parseHostAndPort(active.url);
+      if (!parsed) {
+        showAlert('Format URL host tidak valid.', 'error');
+        return;
+      }
+      const isOnlineHost = parsed.protocol === 'https:';
+      const name = $('virtualPrinterName').value.trim() || 'NextPrintShare Virtual Printer';
+      $('installVirtualBtn').disabled = true;
+      const res = await window.npsClient.installVirtualPrinter({
+        host: parsed.host,
+        port: parsed.port,
+        name,
+        useOnlineRelay: isOnlineHost,
+      });
+      $('installVirtualBtn').disabled = false;
+      showAlert(res.message || (res.success ? 'Printer virtual berhasil dipasang.' : 'Gagal memasang printer virtual.'), res.success ? 'success' : 'error');
+    });
+
+    $('removeVirtualBtn').addEventListener('click', async () => {
+      hideAlert();
+      const name = $('virtualPrinterName').value.trim() || 'NextPrintShare Virtual Printer';
+      const active = getActiveHostObj();
+      const parsed = active ? parseHostAndPort(active.url) : null;
+      $('removeVirtualBtn').disabled = true;
+      const res = await window.npsClient.removeVirtualPrinter({
+        name,
+        host: parsed?.host,
+        port: parsed?.port,
+        useOnlineRelay: parsed?.protocol === 'https:',
+      });
+      $('removeVirtualBtn').disabled = false;
+      showAlert(res.message || 'Proses hapus printer virtual selesai.', res.success ? 'success' : 'error');
+    });
+
+    $('clearQueueBtn').addEventListener('click', async () => {
+      hideAlert();
+      const name = $('virtualPrinterName').value.trim() || 'NextPrintShare Virtual Printer';
+      $('clearQueueBtn').disabled = true;
+      const res = await window.npsClient.clearVirtualPrinterQueue({ name });
+      $('clearQueueBtn').disabled = false;
+      showAlert(res.message || 'Pembersihan antrean selesai.', res.success ? 'success' : 'error');
+    });
+
+    function setSelectedFile(fileInfo) {
+      state.selectedFile = fileInfo;
+      if (fileInfo) {
+        $('selectedFileName').textContent = fileInfo.name;
+        const kb = Math.max(1, Math.round((fileInfo.size || 0) / 1024));
+        $('selectedFileSize').textContent = `${kb} KB - ${fileInfo.path}`;
+        $('selectedFileBar').classList.add('visible');
+      } else {
+        $('selectedFileBar').classList.remove('visible');
+      }
+      updateQuickPrintButton();
+    }
+
+    const dropzone = $('dropzone');
+    dropzone.addEventListener('click', async () => {
+      const picked = await window.npsClient.selectFile();
+      if (picked && picked.path) {
+        setSelectedFile(picked);
+      }
+    });
+    dropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      dropzone.classList.add('dragover');
+    });
+    dropzone.addEventListener('dragleave', () => {
+      dropzone.classList.remove('dragover');
+    });
+    dropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      dropzone.classList.remove('dragover');
+      const file = e.dataTransfer?.files?.[0];
+      let droppedPath = '';
+      if (file) {
+        try {
+          droppedPath = window.npsClient.getPathForFile(file) || file.path || '';
+        } catch {
+          droppedPath = file.path || '';
+        }
+      }
+      if (file && droppedPath) {
+        setSelectedFile({
+          path: droppedPath,
+          name: file.name,
+          size: file.size || 0,
+        });
+      }
+    });
+
+    $('clearFileBtn').addEventListener('click', () => setSelectedFile(null));
+    $('printerSelect').addEventListener('change', updateQuickPrintButton);
+    $('refreshPrintersBtn').addEventListener('click', loadPrinters);
+
+    $('quickPrintBtn').addEventListener('click', async () => {
+      hideAlert();
+      const active = getActiveHostObj();
+      const printerId = $('printerSelect').value;
+      if (!active || !active.token || !state.selectedFile || !printerId) {
+        showAlert('Pastikan host terhubung, printer dipilih, dan file tersedia.', 'error');
+        return;
+      }
+
+      $('quickPrintBtn').disabled = true;
+      $('quickPrintBtn').textContent = 'Mengirim dan mencetak...';
+      const res = await window.npsClient.quickPrint({
+        url: active.url,
+        token: active.token,
+        printerId,
+        filePath: state.selectedFile.path,
+        options: {
+          copies: Number($('copiesInput').value) || 1,
+          colorMode: $('colorModeSelect').value,
+          paperSize: $('paperSizeSelect').value,
+          orientation: $('orientationSelect').value,
+          duplex: $('duplexSelect').value,
+        },
+      });
+      $('quickPrintBtn').textContent = 'Kirim Dokumen & Cetak Sekarang';
+      updateQuickPrintButton();
+
+      if (!res.success) {
+        showAlert(res.message || 'Gagal mengirim tugas cetak.', 'error');
+        return;
+      }
+      showAlert(res.message || 'Dokumen berhasil dikirim ke antrean cetak host.', 'success');
+      setSelectedFile(null);
+    });
+
+    window.npsClient.onHostDiscovered((host) => {
+      if (!state.discovered.some((d) => d.url === host.url)) {
+        state.discovered.push(host);
+        renderDiscovered();
+      }
+    });
+
+    window.npsClient.onDiscoveryReset(() => {
+      state.discovered = [];
+      renderDiscovered();
+    });
+
+    window.npsClient.onFocusTab((tabName) => {
+      if (tabName === 'hosts' || tabName === 'quickdrop') {
+        switchTab(tabName);
+      }
+    });
+
+    window.npsClient.onRelayLog((entry) => {
+      if (!entry) return;
+      state.relayLogs.unshift(entry);
+      if (state.relayLogs.length > 30) state.relayLogs.length = 30;
+      renderRelayLogs();
+    });
+
+    window.npsClient.onAuthExpired((payload) => {
+      void loadSavedHosts();
+      if (payload?.message) {
+        showAlert(payload.message, 'error');
+      }
+    });
+
+    async function bootstrap() {
+      const info = await window.npsClient.getAppInfo();
+      if (info?.version) {
+        $('appVersion').textContent = `v${info.version}`;
+      }
+      const relay = await window.npsClient.getRelayInfo().catch(() => null);
+      if (relay && relay.url) {
+        state.relayInfo = relay;
+        if (relay.port && relay.port !== 54322) {
+          const warnBox = $('relayPortWarning');
+          warnBox.textContent = `Peringatan: Relay IPP berjalan di port ${relay.port} (bukan 54322). Jika menggunakan Printer Virtual Online, pasang ulang printer virtual agar mengarah ke port terbaru.`;
+          warnBox.classList.add('visible');
+        }
+      }
+      const logs = await window.npsClient.getRelayLogs().catch(() => []);
+      if (Array.isArray(logs)) {
+        state.relayLogs = logs;
+        renderRelayLogs();
+      }
+      await loadSavedHosts();
+      await window.npsClient.discoverHosts();
+      void checkOnlineBridge(true);
+    }
+
+    bootstrap();
+  </script>
+</body>
+</html>

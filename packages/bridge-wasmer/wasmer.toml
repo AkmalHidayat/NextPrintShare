@@ -1,0 +1,19 @@
+[package]
+name = "akmalhidayatwork/nextprintshare-bridge"
+version = "0.1.6"
+description = "NextPrintShare Option B Frontend & Discovery Bridge for Wasmer Edge"
+entrypoint = "python"
+
+[dependencies]
+"python/python" = "*"
+
+[fs]
+"/" = "."
+
+[[command]]
+name = "python"
+module = "python/python:python"
+runner = "wasi"
+
+[command.annotations.wasi]
+env = ["PYTHONPATH=/vendor:.", "PYTHONEXECUTABLE=/bin/python", "USER=wasmer", "USERNAME=wasmer", "LOGNAME=wasmer"]

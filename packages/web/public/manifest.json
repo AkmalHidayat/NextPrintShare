@@ -1,0 +1,17 @@
+{
+  "name": "NextPrintShare",
+  "short_name": "NextPrint",
+  "description": "Server Cetak & Scan Jaringan Lokal dan Online",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F7F5F0",
+  "theme_color": "#C43E1F",
+  "icons": [
+    {
+      "src": "/printer-icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

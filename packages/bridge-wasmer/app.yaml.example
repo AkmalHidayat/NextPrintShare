@@ -1,0 +1,29 @@
+name: nextprintshare-bridge
+owner: your-wasmer-username
+package: .
+env:
+  PYTHONEXECUTABLE: /bin/python
+  PYTHONPATH: /vendor:.
+  USER: wasmer
+  USERNAME: wasmer
+  LOGNAME: wasmer
+  BRIDGE_SECRET: replace-with-strong-random-secret
+  HOST_STALE_SECONDS: '300'
+  # Optional: isi variabel DB_* berikut untuk memakai Wasmer / Cloud MySQL Database
+  # Jika dikosongkan, app memakai SQLite lokal (BRIDGE_SQLITE_PATH)
+  DB_HOST: ''
+  DB_PORT: '3306'
+  DB_USER: ''
+  DB_PASSWORD: ''
+  DB_NAME: ''
+cli_args:
+- -m
+- flask
+- --app
+- app
+- run
+- --host
+- 0.0.0.0
+- --port
+- '8000'
+kind: wasmer.io/App.v0

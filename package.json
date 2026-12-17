@@ -1,0 +1,21 @@
+{
+  "name": "nextprintshare-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev:server": "npm --workspace=@nextprintshare/server run dev",
+    "dev:web": "npm --workspace=@nextprintshare/web run dev",
+    "build:web": "npm --workspace=@nextprintshare/web run build",
+    "build:server": "npm --workspace=@nextprintshare/server run build",
+    "pack:host": "npm --workspace=@nextprintshare/host-desktop run build:exe",
+    "pack:client": "npm --workspace=@nextprintshare/client-desktop run build:exe",
+    "test": "npm --workspace=@nextprintshare/server run test"
+  },
+  "devDependencies": {
+    "app-builder-bin": "^5.0.0-alpha.10",
+    "typescript": "^5.7.0"
+  }
+}
