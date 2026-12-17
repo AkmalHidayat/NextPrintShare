@@ -14,12 +14,14 @@ import {
   Download,
   FileCheck,
   Save,
-  Edit3
+  Edit3,
+  RefreshCw
 } from 'lucide-react';
 import {
   AdminUserRow,
   AuditLogEntry,
   HostSettingsPublic,
+  HostUpdateState,
   Printer,
   Scanner,
   SystemInfo,
@@ -46,6 +48,8 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
   const [subTab, setSubTab] = useState<AdminSubTab>('network');
 
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
+  const [hostUpdate, setHostUpdate] = useState<HostUpdateState | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [settings, setSettings] = useState<HostSettingsPublic | null>(null);
   const [scanners, setScanners] = useState<Scanner[]>([]);
   const [users, setUsers] = useState<AdminUserRow[]>([]);
@@ -79,13 +83,15 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
   const [uPrinterPerms, setUPrinterPerms] = useState<Record<string, boolean>>({});
 
   const loadNetworkAndSystem = async () => {
-    const [sysRes, setRes, tunRes] = await Promise.all([
+    const [sysRes, setRes, tunRes, updRes] = await Promise.all([
       apiFetch('/api/v1/system/status'),
       apiFetch('/api/v1/system/settings'),
-      apiFetch('/api/v1/tunnel/status')
+      apiFetch('/api/v1/tunnel/status'),
+      apiFetch('/api/v1/system/update')
     ]);
     if (sysRes.success) setSystemInfo(sysRes.system);
     if (setRes.success) setSettings(setRes.settings);
+    if (updRes.success && updRes.update) setHostUpdate(updRes.update);
     if (tunRes.success) {
       onTunnelChanged(tunRes.tunnel);
       if (tunRes.config) {
@@ -643,6 +649,129 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
               </div>
             </div>
           )}
+
+          <div className="card">
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem', marginBottom: '0.75rem' }}>
+              <div>
+                <h3 style={{ fontSize: '1rem', fontWeight: 700 }}>Pembaruan Otomatis Host</h3>
+                <p style={{ fontSize: '0.82rem', color: 'var(--text-muted)', margin: '0.2rem 0 0' }}>
+                  Versi terpasang: <strong>v{hostUpdate?.currentVersion || systemInfo?.version || '2.1.0'}</strong>
+                  {hostUpdate?.latestVersion && hostUpdate.latestVersion !== hostUpdate.currentVersion
+                    ? ` (Terbaru: v${hostUpdate.latestVersion})`
+                    : ''}
+                </p>
+              </div>
+              <span
+                className={`badge ${
+                  hostUpdate?.status === 'downloaded'
+                    ? 'badge-success'
+                    : hostUpdate?.status === 'downloading' || hostUpdate?.status === 'checking'
+                    ? 'badge-warning'
+                    : hostUpdate?.status === 'error'
+                    ? 'badge-danger'
+                    : 'badge-success'
+                }`}
+              >
+                {hostUpdate?.status === 'downloaded'
+                  ? 'Siap dipasang'
+                  : hostUpdate?.status === 'downloading'
+                  ? `Mengunduh ${hostUpdate.progress}%`
+                  : hostUpdate?.status === 'checking'
+                  ? 'Memeriksa...'
+                  : hostUpdate?.status === 'error'
+                  ? 'Gagal periksa'
+                  : hostUpdate?.status === 'up-to-date'
+                  ? 'Sudah terbaru'
+                  : hostUpdate?.supported
+                  ? 'Aktif'
+                  : 'Mode Dev/CLI'}
+              </span>
+            </div>
+
+            {hostUpdate?.status === 'downloading' && (
+              <div style={{ height: '6px', background: 'var(--surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: '0.75rem' }}>
+                <div style={{ width: `${hostUpdate.progress || 0}%`, height: '100%', background: 'var(--primary)', transition: 'width 0.2s ease' }} />
+              </div>
+            )}
+
+            {hostUpdate?.error && (
+              <div style={{ fontSize: '0.8rem', color: 'var(--danger)', marginBottom: '0.75rem' }}>
+                {hostUpdate.error}
+              </div>
+            )}
+
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '0.75rem' }}>
+              <label htmlFor="hostAutoUpdateToggle" style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', fontSize: '0.85rem', cursor: 'pointer' }}>
+                <input
+                  id="hostAutoUpdateToggle"
+                  type="checkbox"
+                  checked={Boolean(hostUpdate?.autoUpdate)}
+                  disabled={!hostUpdate?.supported}
+                  onChange={async (e) => {
+                    const data = await apiFetch('/api/v1/system/update/settings', {
+                      method: 'PUT',
+                      body: JSON.stringify({ autoUpdate: e.target.checked })
+                    });
+                    if (data.success && data.update) {
+                      setHostUpdate(data.update);
+                      showToast('success', data.update.autoUpdate ? 'Auto-update Host diaktifkan.' : 'Auto-update Host dinonaktifkan.');
+                    } else {
+                      showToast('error', data.message || 'Gagal mengubah pengaturan auto-update.');
+                    }
+                  }}
+                />
+                Pasang pembaruan otomatis saat antrean cetak kosong
+              </label>
+
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={checkingUpdate}
+                  onClick={async () => {
+                    setCheckingUpdate(true);
+                    const data = await apiFetch('/api/v1/system/update/check', { method: 'POST', body: JSON.stringify({}) });
+                    setCheckingUpdate(false);
+                    if (data.success && data.update) {
+                      setHostUpdate(data.update);
+                      showToast('info', data.message || 'Pemeriksaan pembaruan selesai.');
+                    } else {
+                      showToast('error', data.message || 'Gagal memeriksa pembaruan.');
+                    }
+                  }}
+                >
+                  {checkingUpdate ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
+                  Cek Pembaruan
+                </button>
+
+                {hostUpdate?.status === 'downloaded' && (
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    onClick={async () => {
+                      const data = await apiFetch('/api/v1/system/update/install', { method: 'POST', body: JSON.stringify({}) });
+                      if (data.success) {
+                        showToast('success', data.message || 'Memasang pembaruan Host...');
+                      } else {
+                        showToast('error', data.message || 'Gagal memasang pembaruan.');
+                      }
+                    }}
+                  >
+                    Pasang &amp; Restart Host
+                  </button>
+                )}
+
+                <a
+                  href={hostUpdate?.releaseUrl || 'https://github.com/AkmalHidayat/NextPrintShare/releases'}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="btn btn-sm"
+                >
+                  <ExternalLink size={14} /> Rilis GitHub
+                </a>
+              </div>
+            </div>
+          </div>
         </div>
       )}
 

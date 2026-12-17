@@ -1,67 +1,328 @@
-const { dialog, shell } = require('electron');
-const https = require('node:https');
+const { app, dialog, shell } = require('electron');
 
-/**
- * Optional lightweight update checker.
- * Only queries a remote manifest when an updateFeedUrl is explicitly configured in desktop-prefs.json.
- */
-async function checkForUpdatesManual(prefs = {}) {
-  const feedUrl = prefs.updateFeedUrl;
-  if (!feedUrl) {
-    await dialog.showMessageBox({
-      type: 'info',
-      title: 'Pembaruan NextPrintShare',
-      message: 'NextPrintShare Host v2.0.0 sudah terpasang.',
-      detail:
-        'Pemeriksaan pembaruan otomatis siap digunakan bila URL rilis (GitHub Releases / server internal) dikonfigurasi di desktop-prefs.json.'
-    });
-    return;
-  }
+const DEFAULT_FEED_URL = 'https://github.com/AkmalHidayat/NextPrintShare/releases/latest/download/';
+const RELEASES_PAGE_URL = 'https://github.com/AkmalHidayat/NextPrintShare/releases';
+const CHECK_INTERVAL_MS = 2 * 60 * 60 * 1000;
+const STARTUP_DELAY_MS = 15 * 1000;
+const RETRY_IDLE_MS = 30 * 1000;
 
+function normalizeFeedUrl(rawUrl) {
+  const base = String(rawUrl || DEFAULT_FEED_URL).trim() || DEFAULT_FEED_URL;
+  return base.endsWith('/') ? base : `${base}/`;
+}
+
+function loadElectronUpdater() {
   try {
-    const latest = await new Promise((resolve, reject) => {
-      https
-        .get(feedUrl, { headers: { 'User-Agent': 'NextPrintShare-Host/2.0.0' } }, res => {
-          let raw = '';
-          res.on('data', c => (raw += c));
-          res.on('end', () => {
-            try {
-              resolve(JSON.parse(raw));
-            } catch (err) {
-              reject(err);
-            }
-          });
-        })
-        .on('error', reject);
-    });
-
-    const remoteTag = String(latest.tag_name || latest.version || '').replace(/^v/, '');
-    if (remoteTag && remoteTag !== '2.0.0') {
-      const choice = await dialog.showMessageBox({
-        type: 'question',
-        buttons: ['Buka Halaman Rilis', 'Nanti'],
-        title: 'Pembaruan Tersedia',
-        message: `Versi baru v${remoteTag} tersedia.`,
-        detail: 'Klik Buka Halaman Rilis untuk mengunduh installer terbaru.'
-      });
-      if (choice.response === 0 && latest.html_url) {
-        shell.openExternal(latest.html_url);
-      }
-    } else {
-      await dialog.showMessageBox({
-        type: 'info',
-        title: 'Pembaruan NextPrintShare',
-        message: 'Aplikasi Anda sudah versi terbaru (v2.0.0).'
-      });
-    }
-  } catch (err) {
-    await dialog.showMessageBox({
-      type: 'warning',
-      title: 'Gagal Memeriksa Pembaruan',
-      message: 'Tidak dapat menghubungi server pembaruan saat ini.',
-      detail: err.message
-    });
+    return require('electron-updater').autoUpdater;
+  } catch {
+    return null;
   }
 }
 
-module.exports = { checkForUpdatesManual };
+function createHostUpdater(options = {}) {
+  const {
+    loadPrefs = () => ({}),
+    savePrefs = () => ({}),
+    onStateChange = () => {},
+    onNotify = () => {},
+    onBeforeInstall = async () => {},
+    getActiveJobCount = () => 0
+  } = options;
+
+  const autoUpdater = loadElectronUpdater();
+  const initialPrefs = loadPrefs();
+  const state = {
+    supported: Boolean(app.isPackaged && autoUpdater),
+    status: 'idle',
+    currentVersion: app.getVersion(),
+    latestVersion: null,
+    progress: 0,
+    autoUpdate: initialPrefs.autoUpdate !== false,
+    lastCheckedAt: null,
+    error: null,
+    releaseUrl: RELEASES_PAGE_URL
+  };
+
+  let isManualCheck = false;
+  let isInstalling = false;
+  let autoCheckTimer = null;
+  let startupTimer = null;
+  let idleInstallTimer = null;
+  let configured = false;
+
+  const emitState = () => {
+    try {
+      onStateChange({ ...state });
+    } catch {}
+  };
+
+  const clearIdleInstallTimer = () => {
+    if (idleInstallTimer) {
+      clearTimeout(idleInstallTimer);
+      idleInstallTimer = null;
+    }
+  };
+
+  async function installNow() {
+    if (isInstalling || !state.supported || !autoUpdater) return false;
+    isInstalling = true;
+    clearIdleInstallTimer();
+    try {
+      await onBeforeInstall();
+    } catch {}
+    setImmediate(() => {
+      try {
+        autoUpdater.quitAndInstall(true, true);
+      } catch (err) {
+        isInstalling = false;
+        state.status = 'error';
+        state.error = err?.message || 'Gagal memasang pembaruan.';
+        emitState();
+      }
+    });
+    return true;
+  }
+
+  function scheduleSafeAutoInstall(delayMs = 15000) {
+    clearIdleInstallTimer();
+    if (!state.autoUpdate || state.status !== 'downloaded' || isInstalling) return;
+
+    idleInstallTimer = setTimeout(() => {
+      if (!state.autoUpdate || state.status !== 'downloaded' || isInstalling) return;
+      let activeJobs = 0;
+      try {
+        activeJobs = Number(getActiveJobCount()) || 0;
+      } catch {
+        activeJobs = 0;
+      }
+
+      if (activeJobs > 0) {
+        scheduleSafeAutoInstall(RETRY_IDLE_MS);
+        return;
+      }
+
+      void installNow();
+    }, delayMs);
+    if (typeof idleInstallTimer.unref === 'function') {
+      idleInstallTimer.unref();
+    }
+  }
+
+  function configureUpdater() {
+    if (configured || !autoUpdater) return;
+    configured = true;
+
+    const prefs = loadPrefs();
+    const feedUrl = normalizeFeedUrl(prefs.updateFeedUrl);
+    autoUpdater.channel = 'host';
+    autoUpdater.autoDownload = true;
+    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.allowPrerelease = false;
+    autoUpdater.setFeedURL({
+      provider: 'generic',
+      url: feedUrl,
+      channel: 'host'
+    });
+
+    autoUpdater.on('checking-for-update', () => {
+      state.status = 'checking';
+      state.error = null;
+      emitState();
+    });
+
+    autoUpdater.on('update-available', info => {
+      state.status = 'available';
+      state.latestVersion = info?.version || null;
+      state.progress = 0;
+      state.error = null;
+      onNotify(
+        'Pembaruan Host Tersedia',
+        `Versi baru v${info?.version || ''} ditemukan dan sedang diunduh di latar belakang.`
+      );
+      emitState();
+    });
+
+    autoUpdater.on('download-progress', progressObj => {
+      state.status = 'downloading';
+      state.progress = Math.max(0, Math.min(100, Math.round(progressObj?.percent || 0)));
+      emitState();
+    });
+
+    autoUpdater.on('update-not-available', info => {
+      const wasManual = isManualCheck;
+      isManualCheck = false;
+      state.status = 'up-to-date';
+      state.latestVersion = info?.version || app.getVersion();
+      state.progress = 0;
+      state.lastCheckedAt = new Date().toISOString();
+      state.error = null;
+      emitState();
+
+      if (wasManual) {
+        void dialog.showMessageBox({
+          type: 'info',
+          title: 'Pembaruan NextPrintShare Host',
+          message: `Aplikasi Anda sudah versi terbaru (v${app.getVersion()}).`
+        });
+      }
+    });
+
+    autoUpdater.on('update-downloaded', info => {
+      isManualCheck = false;
+      state.status = 'downloaded';
+      state.latestVersion = info?.version || state.latestVersion;
+      state.progress = 100;
+      state.lastCheckedAt = new Date().toISOString();
+      state.error = null;
+      onNotify(
+        `Pembaruan Host v${state.latestVersion || ''} Siap`,
+        state.autoUpdate
+          ? 'Akan dipasang otomatis saat antrean cetak kosong.'
+          : 'Klik menu tray atau Web Admin untuk memasang dan restart.'
+      );
+      emitState();
+
+      if (state.autoUpdate) {
+        scheduleSafeAutoInstall(15000);
+      }
+    });
+
+    autoUpdater.on('error', err => {
+      const wasManual = isManualCheck;
+      isManualCheck = false;
+      const msg = err?.message || String(err || 'Gagal memeriksa pembaruan.');
+      const isMissingRelease = /\b404\b|not found|ERR_HTTP_RESPONSE_CODE_FAILURE/i.test(msg);
+
+      if (!wasManual && isMissingRelease) {
+        state.status = 'idle';
+        state.error = null;
+        emitState();
+        return;
+      }
+
+      state.status = 'error';
+      state.error = isMissingRelease
+        ? 'Belum ada file rilis (host.yml) di GitHub Releases atau koneksi bermasalah.'
+        : msg;
+      emitState();
+
+      if (wasManual) {
+        void dialog
+          .showMessageBox({
+            type: 'warning',
+            buttons: ['Buka GitHub Releases', 'Tutup'],
+            title: 'Gagal Memeriksa Pembaruan',
+            message: 'Tidak dapat memeriksa pembaruan otomatis saat ini.',
+            detail: state.error
+          })
+          .then(choice => {
+            if (choice.response === 0) {
+              void shell.openExternal(RELEASES_PAGE_URL);
+            }
+          });
+      }
+    });
+  }
+
+  async function checkForUpdates({ manual = false } = {}) {
+    if (!state.supported || !autoUpdater) {
+      if (manual) {
+        const choice = await dialog.showMessageBox({
+          type: 'info',
+          buttons: ['Buka GitHub Releases', 'Tutup'],
+          title: 'Pembaruan NextPrintShare Host',
+          message: `NextPrintShare Host v${app.getVersion()} (Mode Pengembangan)`,
+          detail:
+            'Pembaruan otomatis berjalan penuh pada versi installer (.exe) yang terpasang dari GitHub Releases.'
+        });
+        if (choice.response === 0) {
+          void shell.openExternal(RELEASES_PAGE_URL);
+        }
+      }
+      return { ...state };
+    }
+
+    configureUpdater();
+    isManualCheck = Boolean(manual);
+    try {
+      await autoUpdater.checkForUpdates();
+    } catch (err) {
+      if (manual) {
+        state.status = 'error';
+        state.error = err?.message || 'Gagal memeriksa pembaruan.';
+        emitState();
+      }
+    }
+    return { ...state };
+  }
+
+  function setAutoUpdate(enabled) {
+    state.autoUpdate = Boolean(enabled);
+    savePrefs({ autoUpdate: state.autoUpdate });
+    emitState();
+    if (state.autoUpdate && state.status === 'downloaded') {
+      scheduleSafeAutoInstall(15000);
+    } else if (!state.autoUpdate) {
+      clearIdleInstallTimer();
+    }
+    return { ...state };
+  }
+
+  function startAutoCheck() {
+    if (!state.supported || process.env.NEXTPRINTSHARE_NO_AUTOUPDATE === '1') return;
+    configureUpdater();
+    if (startupTimer) clearTimeout(startupTimer);
+    if (autoCheckTimer) clearInterval(autoCheckTimer);
+
+    startupTimer = setTimeout(() => {
+      void checkForUpdates({ manual: false });
+    }, STARTUP_DELAY_MS);
+    if (typeof startupTimer.unref === 'function') startupTimer.unref();
+
+    autoCheckTimer = setInterval(() => {
+      void checkForUpdates({ manual: false });
+    }, CHECK_INTERVAL_MS);
+    if (typeof autoCheckTimer.unref === 'function') autoCheckTimer.unref();
+  }
+
+  function stopAutoCheck() {
+    clearIdleInstallTimer();
+    if (startupTimer) {
+      clearTimeout(startupTimer);
+      startupTimer = null;
+    }
+    if (autoCheckTimer) {
+      clearInterval(autoCheckTimer);
+      autoCheckTimer = null;
+    }
+  }
+
+  function getState() {
+    return { ...state };
+  }
+
+  function getController() {
+    return {
+      getState,
+      checkNow: () => checkForUpdates({ manual: false }),
+      setAutoUpdate,
+      installNow
+    };
+  }
+
+  return {
+    getState,
+    getController,
+    checkForUpdates,
+    setAutoUpdate,
+    installNow,
+    startAutoCheck,
+    stopAutoCheck
+  };
+}
+
+module.exports = {
+  createHostUpdater,
+  DEFAULT_FEED_URL,
+  RELEASES_PAGE_URL
+};

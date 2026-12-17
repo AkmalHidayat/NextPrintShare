@@ -1,11 +1,51 @@
 import { FastifyInstance } from 'fastify';
+import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import { UsageStats } from '@nextprintshare/common';
 import { getDatabase, getHostSettings, saveHostSettings } from '../db/index.js';
 import { TunnelManager } from '../tunnel/index.js';
 import { detectConverterCapabilities } from '../services/converter.js';
 import { getAuditLogs, logAudit } from '../services/audit.js';
 import { eventBus } from '../services/events.js';
+import type { HostUpdateState, HostUpdaterController } from '../bootstrap.js';
+
+const RELEASES_URL = 'https://github.com/AkmalHidayat/NextPrintShare/releases';
+
+function resolveServerVersion(): string {
+  const candidates = [
+    path.resolve(__dirname, '../../package.json'),
+    path.resolve(process.cwd(), 'packages/server/package.json'),
+    path.resolve(process.cwd(), 'package.json')
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand)) {
+        const pkg = JSON.parse(fs.readFileSync(cand, 'utf8'));
+        if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+          return pkg.version.trim();
+        }
+      }
+    } catch {}
+  }
+  return process.env.npm_package_version || '2.1.0';
+}
+
+const APP_VERSION = resolveServerVersion();
+
+function getFallbackUpdateState(): HostUpdateState {
+  return {
+    supported: false,
+    status: 'idle',
+    currentVersion: APP_VERSION,
+    latestVersion: null,
+    progress: 0,
+    autoUpdate: false,
+    lastCheckedAt: null,
+    error: null,
+    releaseUrl: RELEASES_URL
+  };
+}
 
 function csvCell(val: unknown): string {
   const s = String(val ?? '');
@@ -37,7 +77,7 @@ export function registerSystemRoutes(app: FastifyInstance) {
     return {
       success: true,
       system: {
-        version: '2.0.0',
+        version: APP_VERSION,
         os: process.platform,
         hostname: os.hostname(),
         localIps,
@@ -271,5 +311,77 @@ export function registerSystemRoutes(app: FastifyInstance) {
   app.get('/api/v1/events', { preHandler: [(app as any).authenticateQueryOrHeader] }, async (req: any, reply) => {
     eventBus.subscribe(reply, req.user);
     return reply;
+  });
+
+  app.get('/api/v1/system/update', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
+    if (req.user.role !== 'admin') {
+      return reply.status(403).send({ success: false, message: 'Hanya admin yang boleh melihat status pembaruan.' });
+    }
+    const controller = (app as any).updaterController as HostUpdaterController | undefined;
+    return {
+      success: true,
+      update: controller ? controller.getState() : getFallbackUpdateState()
+    };
+  });
+
+  app.post('/api/v1/system/update/check', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
+    if (req.user.role !== 'admin') {
+      return reply.status(403).send({ success: false, message: 'Hanya admin yang boleh memeriksa pembaruan.' });
+    }
+    const controller = (app as any).updaterController as HostUpdaterController | undefined;
+    if (!controller) {
+      return {
+        success: true,
+        update: getFallbackUpdateState(),
+        message: 'Server berjalan tanpa Host Desktop wrapper.'
+      };
+    }
+    const update = await controller.checkNow();
+    return { success: true, update };
+  });
+
+  app.put('/api/v1/system/update/settings', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
+    if (req.user.role !== 'admin') {
+      return reply.status(403).send({ success: false, message: 'Hanya admin yang boleh mengubah pengaturan pembaruan.' });
+    }
+    const body = (req.body as any) || {};
+    const controller = (app as any).updaterController as HostUpdaterController | undefined;
+    if (!controller) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Pembaruan otomatis hanya tersedia pada Host Desktop terpasang.'
+      });
+    }
+    const update = controller.setAutoUpdate(Boolean(body.autoUpdate));
+    logAudit({ userId: req.user.id, action: 'system.update_settings', details: { autoUpdate: update.autoUpdate }, ipAddress: req.ip });
+    return { success: true, update };
+  });
+
+  app.post('/api/v1/system/update/install', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
+    if (req.user.role !== 'admin') {
+      return reply.status(403).send({ success: false, message: 'Hanya admin yang boleh memasang pembaruan.' });
+    }
+    const controller = (app as any).updaterController as HostUpdaterController | undefined;
+    if (!controller) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Pembaruan otomatis hanya tersedia pada Host Desktop terpasang.'
+      });
+    }
+    const current = controller.getState();
+    if (current.status !== 'downloaded') {
+      return reply.status(400).send({
+        success: false,
+        message: 'Belum ada paket pembaruan yang selesai diunduh.'
+      });
+    }
+    logAudit({ userId: req.user.id, action: 'system.update_install', details: { version: current.latestVersion }, ipAddress: req.ip });
+    setTimeout(() => {
+      void controller.installNow();
+    }, 400);
+    return {
+      success: true,
+      message: 'Memasang pembaruan dan memulai ulang Host...'
+    };
   });
 }

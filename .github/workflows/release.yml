@@ -1,0 +1,85 @@
+name: Release Desktop Installers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag rilis opsional jika dijalankan manual (contoh: v2.1.0)'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download cloudflared.exe
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "packages/server/bin" | Out-Null
+          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "packages/server/bin/cloudflared.exe"
+
+      - name: Build common, server, and web
+        run: npm run build:all
+
+      - name: Run server test suite
+        run: npm test
+
+      - name: Build Host Desktop installer & host.yml
+        run: npm run pack:host
+
+      - name: Build Client Desktop installer & client.yml
+        run: npm run pack:client
+
+      - name: Stage release artifacts
+        shell: pwsh
+        run: |
+          $stage = "release-assets"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $required = @(
+            "packages/host-desktop/dist-installer/host.yml",
+            "packages/client-desktop/dist-installer/client.yml"
+          )
+          foreach ($f in $required) {
+            if (-not (Test-Path $f)) { throw "Missing required update metadata: $f" }
+            Copy-Item $f -Destination $stage
+          }
+
+          $hostExe = Get-ChildItem "packages/host-desktop/dist-installer" -Filter "NextPrintShare-Host-Setup-*.exe" | Select-Object -First 1
+          $hostBlock = Get-ChildItem "packages/host-desktop/dist-installer" -Filter "NextPrintShare-Host-Setup-*.exe.blockmap" | Select-Object -First 1
+          $clientExe = Get-ChildItem "packages/client-desktop/dist-installer" -Filter "NextPrintShare-Client-Setup-*.exe" | Select-Object -First 1
+          $clientBlock = Get-ChildItem "packages/client-desktop/dist-installer" -Filter "NextPrintShare-Client-Setup-*.exe.blockmap" | Select-Object -First 1
+
+          foreach ($item in @($hostExe, $hostBlock, $clientExe, $clientBlock)) {
+            if ($null -eq $item) { throw "Missing expected installer or blockmap artifact." }
+            Copy-Item $item.FullName -Destination $stage
+          }
+
+          Get-ChildItem $stage | Select-Object Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: release-assets/*

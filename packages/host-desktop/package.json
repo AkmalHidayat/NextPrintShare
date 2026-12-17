@@ -1,6 +1,6 @@
 {
   "name": "@nextprintshare/host-desktop",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "NextPrintShare Host Server - Aplikasi Desktop Latar Belakang & System Tray",
   "author": "NextPrintShare",
   "main": "main.cjs",
@@ -8,7 +8,7 @@
     "start": "electron .",
     "prepare:bundle": "node prepare-bundle.cjs",
     "pack:dir": "node prepare-bundle.cjs && electron-builder --dir",
-    "build:exe": "node prepare-bundle.cjs && electron-builder --win nsis"
+    "build:exe": "node prepare-bundle.cjs && electron-builder --win nsis --publish never"
   },
   "dependencies": {
     "@fastify/cors": "^10.0.1",
@@ -19,6 +19,7 @@
     "@fastify/websocket": "^11.0.1",
     "bcryptjs": "^3.0.2",
     "bonjour-service": "^1.3.0",
+    "electron-updater": "^6.8.11",
     "fastify": "^5.2.1",
     "node-sqlite3-wasm": "^0.8.61",
     "pdf-lib": "^1.17.1",
@@ -62,10 +63,20 @@
         "to": "assets"
       }
     ],
+    "publish": [
+      {
+        "provider": "generic",
+        "url": "https://github.com/AkmalHidayat/NextPrintShare/releases/latest/download/",
+        "channel": "host"
+      }
+    ],
     "win": {
-      "target": ["nsis"],
+      "target": [
+        "nsis"
+      ],
       "icon": "assets/icon.ico",
-      "requestedExecutionLevel": "asInvoker"
+      "requestedExecutionLevel": "asInvoker",
+      "artifactName": "NextPrintShare-Host-Setup-${version}.${ext}"
     },
     "nsis": {
       "oneClick": false,

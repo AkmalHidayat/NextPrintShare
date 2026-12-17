@@ -1,6 +1,6 @@
 {
   "name": "nextprintshare-monorepo",
-  "version": "1.0.0",
+  "version": "2.1.0",
   "private": true,
   "workspaces": [
     "packages/*"
@@ -10,6 +10,10 @@
     "dev:web": "npm --workspace=@nextprintshare/web run dev",
     "build:web": "npm --workspace=@nextprintshare/web run build",
     "build:server": "npm --workspace=@nextprintshare/server run build",
+    "build:all": "npm --workspace=@nextprintshare/common run build && npm --workspace=@nextprintshare/server run build && npm --workspace=@nextprintshare/web run build",
+    "bump:patch": "node scripts/bump-version.mjs patch",
+    "bump:minor": "node scripts/bump-version.mjs minor",
+    "bump:major": "node scripts/bump-version.mjs major",
     "pack:host": "npm --workspace=@nextprintshare/host-desktop run build:exe",
     "pack:client": "npm --workspace=@nextprintshare/client-desktop run build:exe",
     "test": "npm --workspace=@nextprintshare/server run test"

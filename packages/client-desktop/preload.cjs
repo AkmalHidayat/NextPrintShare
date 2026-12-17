@@ -21,6 +21,10 @@ contextBridge.exposeInMainWorld('npsClient', {
   removeVirtualPrinter: (payload) => ipcRenderer.invoke('remove-virtual-printer', payload),
   clearVirtualPrinterQueue: (payload) => ipcRenderer.invoke('clear-virtual-printer-queue', payload),
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
+  getUpdateState: () => ipcRenderer.invoke('get-update-state'),
+  checkForUpdates: () => ipcRenderer.invoke('check-for-updates'),
+  installUpdateNow: () => ipcRenderer.invoke('install-update-now'),
+  setAutoUpdate: (enabled) => ipcRenderer.invoke('set-auto-update', enabled),
 
   onHostDiscovered: (callback) => {
     const handler = (_event, data) => callback(data);
@@ -46,5 +50,10 @@ contextBridge.exposeInMainWorld('npsClient', {
     const handler = (_event, payload) => callback(payload);
     ipcRenderer.on('auth-expired', handler);
     return () => ipcRenderer.removeListener('auth-expired', handler);
+  },
+  onUpdateState: (callback) => {
+    const handler = (_event, state) => callback(state);
+    ipcRenderer.on('update-state', handler);
+    return () => ipcRenderer.removeListener('update-state', handler);
   },
 });

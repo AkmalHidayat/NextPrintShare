@@ -89,7 +89,7 @@ describe('Milestone 6 & 7: Pairing, System Status, and Online Tunnel', () => {
     expect(res.statusCode).toBe(200);
     const body = JSON.parse(res.body);
     expect(body.success).toBe(true);
-    expect(body.system.version).toBe('2.0.0');
+    expect(body.system.version).toMatch(/^\d+\.\d+\.\d+$/);
     expect(body.system.memoryUsageMb).toBeGreaterThan(0);
     expect(Array.isArray(body.system.localIps)).toBe(true);
   });

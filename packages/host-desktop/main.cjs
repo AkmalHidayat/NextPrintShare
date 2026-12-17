@@ -1,13 +1,14 @@
 const { app, Tray, Menu, shell, nativeImage, clipboard, Notification } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
-const { checkForUpdatesManual } = require('./updater.cjs');
+const { createHostUpdater } = require('./updater.cjs');
 
 let tray = null;
 let serverMod = null;
 let serverHandle = null;
 let lastServerError = null;
 let listenersAttached = false;
+let hostUpdater = null;
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -36,9 +37,9 @@ function getPrefsPath() {
 function loadPrefs() {
   try {
     const raw = fs.readFileSync(getPrefsPath(), 'utf-8');
-    return { notificationsEnabled: true, port: 54321, startupInitialized: false, ...JSON.parse(raw) };
+    return { notificationsEnabled: true, autoUpdate: true, port: 54321, startupInitialized: false, ...JSON.parse(raw) };
   } catch {
-    return { notificationsEnabled: true, port: 54321, startupInitialized: false };
+    return { notificationsEnabled: true, autoUpdate: true, port: 54321, startupInitialized: false };
   }
 }
 
@@ -87,16 +88,30 @@ function rebuildTrayMenu() {
     }
   } catch {}
 
+  const appVersion = app.getVersion();
+  const updateState = hostUpdater ? hostUpdater.getState() : { status: 'idle', autoUpdate: prefs.autoUpdate !== false };
   const statusLabel = lastServerError
     ? `Status: Error (${lastServerError})`
     : serverHandle
-    ? `NextPrintShare Host v2.0 (Aktif - Port ${port})`
-    : 'NextPrintShare Host v2.0 (Memulai...)';
+    ? `NextPrintShare Host v${appVersion} (Aktif - Port ${port})`
+    : `NextPrintShare Host v${appVersion} (Memulai...)`;
 
   const template = [
     { label: statusLabel, enabled: false },
     { label: `Lokal WiFi: ${localUrl}`, enabled: false }
   ];
+
+  if (updateState.status === 'downloaded') {
+    template.push({
+      label: `Pasang Pembaruan v${updateState.latestVersion || ''} & Restart Sekarang`,
+      click: () => hostUpdater?.installNow()
+    });
+  } else if (updateState.status === 'downloading') {
+    template.push({
+      label: `Mengunduh Pembaruan v${updateState.latestVersion || ''} (${updateState.progress || 0}%)...`,
+      enabled: false
+    });
+  }
 
   if (tunnelStatus.enabled) {
     template.push({
@@ -182,8 +197,14 @@ function rebuildTrayMenu() {
       click: () => shell.openPath(getDataDir())
     },
     {
+      label: 'Pembaruan Otomatis (Auto-Update)',
+      type: 'checkbox',
+      checked: updateState.autoUpdate !== false,
+      click: item => hostUpdater?.setAutoUpdate(item.checked)
+    },
+    {
       label: 'Cek Pembaruan Aplikasi',
-      click: () => checkForUpdatesManual(loadPrefs())
+      click: () => hostUpdater?.checkForUpdates({ manual: true })
     },
     {
       label: 'Restart Server',
@@ -271,7 +292,8 @@ async function startEmbeddedServer() {
           host: process.env.HOST || '0.0.0.0',
           dataDir,
           webDistDir,
-          cloudflaredPath
+          cloudflaredPath,
+          updaterController: hostUpdater ? hostUpdater.getController() : undefined
         });
         break;
       } catch (err) {
@@ -330,8 +352,25 @@ app.whenReady().then(async () => {
     savePrefs({ startupInitialized: true });
   }
 
+  hostUpdater = createHostUpdater({
+    loadPrefs,
+    savePrefs,
+    onStateChange: () => rebuildTrayMenu(),
+    onNotify: showDesktopNotification,
+    onBeforeInstall: async () => {
+      await stopEmbeddedServer();
+    },
+    getActiveJobCount: () => {
+      if (serverMod && typeof serverMod.getActiveJobCount === 'function') {
+        return serverMod.getActiveJobCount();
+      }
+      return 0;
+    }
+  });
+
   createTray();
   await startEmbeddedServer();
+  hostUpdater.startAutoCheck();
 });
 
 app.on('window-all-closed', e => {
@@ -339,5 +378,6 @@ app.on('window-all-closed', e => {
 });
 
 app.on('before-quit', async () => {
+  hostUpdater?.stopAutoCheck();
   await stopEmbeddedServer();
 });

@@ -588,6 +588,68 @@
       border-radius: 4px;
       word-break: break-all;
     }
+
+    .update-banner {
+      display: none;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--primary);
+      background: var(--primary-soft);
+      margin-bottom: 14px;
+      flex-wrap: wrap;
+    }
+
+    .update-banner.visible {
+      display: flex;
+    }
+
+    .update-progress-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+      margin-top: 6px;
+    }
+
+    .update-progress-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--primary);
+      transition: width 0.2s ease;
+    }
+
+    .rail-update-box {
+      border-top: 1px solid var(--border);
+      padding-top: 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .rail-update-status {
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+
+    .rail-update-toggle {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+      cursor: pointer;
+      margin: 0;
+      font-weight: 500;
+    }
+
+    .rail-update-toggle input {
+      width: auto;
+      padding: 0;
+    }
   </style>
 </head>
 <body>
@@ -604,7 +666,7 @@
           </div>
           <div>
             <h1>NextPrintShare</h1>
-            <p>Client <span id="appVersion">v2.0.0</span></p>
+            <p>Client <span id="appVersion">v2.1.0</span></p>
           </div>
         </div>
 
@@ -615,8 +677,16 @@
         </div>
       </div>
 
-      <div style="font-size:11.5px; color:var(--text-muted); border-top:1px solid var(--border); padding-top:12px;">
-        WiFi mDNS &amp; Wasmer Bridge Online Relay
+      <div class="rail-update-box">
+        <div id="railUpdateStatus" class="rail-update-status">Siap memeriksa pembaruan</div>
+        <button type="button" id="checkUpdateBtn" class="btn btn-sm" style="width:100%;">Cek Pembaruan</button>
+        <label for="autoUpdateCheckbox" class="rail-update-toggle">
+          <input type="checkbox" id="autoUpdateCheckbox" checked />
+          <span>Update otomatis</span>
+        </label>
+        <div style="font-size:11px; color:var(--text-muted);">
+          WiFi mDNS &amp; Wasmer Bridge Online Relay
+        </div>
       </div>
     </aside>
 
@@ -635,6 +705,19 @@
           <button type="button" id="openWebBtn" class="btn btn-sm" disabled>Buka Web App</button>
         </div>
       </header>
+
+      <div id="updateBanner" class="update-banner" role="status" aria-live="polite">
+        <div style="flex:1; min-width:220px;">
+          <div id="updateBannerText" style="font-size:13px; font-weight:600;">Pembaruan tersedia</div>
+          <div id="updateProgressTrack" class="update-progress-track" style="display:none;">
+            <div id="updateProgressFill" class="update-progress-fill"></div>
+          </div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button type="button" id="installUpdateBtn" class="btn btn-primary btn-sm" style="display:none;">Pasang &amp; Restart</button>
+          <button type="button" id="dismissUpdateBtn" class="btn btn-sm">Nanti</button>
+        </div>
+      </div>
 
       <div id="globalAlert" class="alert"></div>
 
@@ -1529,10 +1612,101 @@
       }
     });
 
+    let updateBannerDismissed = false;
+    function renderUpdateState(upd) {
+      if (!upd) return;
+      const statusEl = $('railUpdateStatus');
+      const checkBtn = $('checkUpdateBtn');
+      const autoCb = $('autoUpdateCheckbox');
+      const banner = $('updateBanner');
+      const bannerText = $('updateBannerText');
+      const track = $('updateProgressTrack');
+      const fill = $('updateProgressFill');
+      const installBtn = $('installUpdateBtn');
+
+      if (autoCb) autoCb.checked = upd.autoUpdate !== false;
+      if (checkBtn) {
+        checkBtn.disabled = upd.status === 'checking' || upd.status === 'downloading';
+        checkBtn.textContent = upd.status === 'checking' ? 'Memeriksa...' : 'Cek Pembaruan';
+      }
+
+      if (statusEl) {
+        if (upd.status === 'downloading') {
+          statusEl.textContent = `Mengunduh v${upd.latestVersion || ''} (${upd.progress || 0}%)`;
+        } else if (upd.status === 'downloaded') {
+          statusEl.textContent = `v${upd.latestVersion || ''} siap dipasang`;
+        } else if (upd.status === 'up-to-date') {
+          statusEl.textContent = `Versi terbaru (v${upd.currentVersion})`;
+        } else if (upd.status === 'checking') {
+          statusEl.textContent = 'Memeriksa rilis GitHub...';
+        } else if (upd.status === 'error') {
+          statusEl.textContent = 'Gagal memeriksa rilis';
+        } else {
+          statusEl.textContent = upd.supported ? 'Pembaruan otomatis aktif' : 'Mode pengembangan';
+        }
+      }
+
+      if (!banner) return;
+      if (!updateBannerDismissed && (upd.status === 'downloading' || upd.status === 'downloaded')) {
+        banner.classList.add('visible');
+        if (upd.status === 'downloading') {
+          bannerText.textContent = `Mengunduh pembaruan Client v${upd.latestVersion || ''} (${upd.progress || 0}%)...`;
+          track.style.display = 'block';
+          fill.style.width = `${upd.progress || 0}%`;
+          installBtn.style.display = 'none';
+        } else {
+          bannerText.textContent = `Pembaruan Client v${upd.latestVersion || ''} siap dipasang.`;
+          track.style.display = 'none';
+          installBtn.style.display = 'inline-flex';
+        }
+      } else {
+        banner.classList.remove('visible');
+      }
+    }
+
+    $('checkUpdateBtn').addEventListener('click', async () => {
+      updateBannerDismissed = false;
+      const upd = await window.npsClient.checkForUpdates().catch(() => null);
+      if (upd) {
+        renderUpdateState(upd);
+        if (upd.status === 'up-to-date') {
+          showAlert(`Client Anda sudah versi terbaru (v${upd.currentVersion}).`, 'success');
+        } else if (upd.status === 'error' && upd.error) {
+          showAlert(upd.error, 'error');
+        } else if (!upd.supported) {
+          showAlert(`Versi v${upd.currentVersion} (Mode pengembangan). Auto-update aktif pada installer .exe.`, 'info');
+        }
+      }
+    });
+
+    $('installUpdateBtn').addEventListener('click', async () => {
+      $('installUpdateBtn').disabled = true;
+      $('installUpdateBtn').textContent = 'Memasang...';
+      await window.npsClient.installUpdateNow().catch(() => {});
+    });
+
+    $('dismissUpdateBtn').addEventListener('click', () => {
+      updateBannerDismissed = true;
+      $('updateBanner').classList.remove('visible');
+    });
+
+    $('autoUpdateCheckbox').addEventListener('change', async (e) => {
+      const upd = await window.npsClient.setAutoUpdate(e.target.checked).catch(() => null);
+      if (upd) renderUpdateState(upd);
+    });
+
+    window.npsClient.onUpdateState((upd) => {
+      renderUpdateState(upd);
+    });
+
     async function bootstrap() {
       const info = await window.npsClient.getAppInfo();
       if (info?.version) {
         $('appVersion').textContent = `v${info.version}`;
+      }
+      const initialUpdate = await window.npsClient.getUpdateState().catch(() => null);
+      if (initialUpdate) {
+        renderUpdateState(initialUpdate);
       }
       const relay = await window.npsClient.getRelayInfo().catch(() => null);
       if (relay && relay.url) {

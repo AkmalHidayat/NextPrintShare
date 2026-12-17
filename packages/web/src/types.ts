@@ -143,6 +143,18 @@ export interface HostSettingsPublic {
   tunnel: TunnelConfigPublic;
 }
 
+export interface HostUpdateState {
+  supported: boolean;
+  status: 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'up-to-date' | 'error';
+  currentVersion: string;
+  latestVersion: string | null;
+  progress: number;
+  autoUpdate: boolean;
+  lastCheckedAt: string | null;
+  error: string | null;
+  releaseUrl: string;
+}
+
 export interface SystemInfo {
   version: string;
   os: string;

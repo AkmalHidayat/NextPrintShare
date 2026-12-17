@@ -5,6 +5,7 @@ const os = require('node:os');
 const { execFile } = require('node:child_process');
 const { Bonjour } = require('bonjour-service');
 const { startIppRelay } = require('./ipp-relay.cjs');
+const { createClientUpdater } = require('./updater.cjs');
 
 let mainWindow = null;
 let tray = null;
@@ -12,6 +13,7 @@ let bonjour = null;
 let activeBrowser = null;
 let ippRelay = null;
 let isQuitting = false;
+let clientUpdater = null;
 const relayLogs = [];
 
 function recordRelayLog({ jobName, hostName, printerName, status, message }) {
@@ -62,9 +64,9 @@ function getPrefsPath() {
 function loadClientPrefs() {
   try {
     const raw = fs.readFileSync(getPrefsPath(), 'utf8');
-    return { autoStartInitialized: false, ...JSON.parse(raw) };
+    return { autoStartInitialized: false, autoUpdate: true, ...JSON.parse(raw) };
   } catch {
-    return { autoStartInitialized: false };
+    return { autoStartInitialized: false, autoUpdate: true };
   }
 }
 
@@ -347,13 +349,27 @@ function showMainWindow(focusTab) {
   }
 }
 
-function createTray() {
-  const iconPath = resolveAsset('tray.png') || resolveAsset('icon.png');
-  const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
-  tray = new Tray(icon.isEmpty() ? icon : icon.resize({ width: 16, height: 16 }));
-  tray.setToolTip('NextPrintShare Client');
+function rebuildTrayMenu() {
+  if (!tray) return;
+  const updateState = clientUpdater ? clientUpdater.getState() : { status: 'idle', autoUpdate: true };
+  const template = [
+    { label: `NextPrintShare Client v${app.getVersion()}`, enabled: false },
+  ];
 
-  const menu = Menu.buildFromTemplate([
+  if (updateState.status === 'downloaded') {
+    template.push({
+      label: `Pasang Pembaruan v${updateState.latestVersion || ''} & Restart Sekarang`,
+      click: () => void clientUpdater?.installNow(),
+    });
+  } else if (updateState.status === 'downloading') {
+    template.push({
+      label: `Mengunduh Pembaruan v${updateState.latestVersion || ''} (${updateState.progress || 0}%)...`,
+      enabled: false,
+    });
+  }
+
+  template.push(
+    { type: 'separator' },
     { label: 'Buka NextPrintShare Client', click: () => showMainWindow() },
     { label: 'Cetak Cepat (Quick Drop)', click: () => showMainWindow('quickdrop') },
     { label: 'Pindai Host WiFi Ulang', click: () => startDiscovery() },
@@ -365,6 +381,16 @@ function createTray() {
       },
     },
     { type: 'separator' },
+    {
+      label: 'Pembaruan Otomatis (Auto-Update)',
+      type: 'checkbox',
+      checked: updateState.autoUpdate !== false,
+      click: (item) => clientUpdater?.setAutoUpdate(item.checked),
+    },
+    {
+      label: 'Cek Pembaruan Aplikasi',
+      click: () => void clientUpdater?.checkForUpdates({ manual: true }),
+    },
     {
       label: 'Jalankan Otomatis saat Windows Startup',
       type: 'checkbox',
@@ -383,10 +409,19 @@ function createTray() {
         isQuitting = true;
         app.quit();
       },
-    },
-  ]);
+    }
+  );
 
-  tray.setContextMenu(menu);
+  tray.setContextMenu(Menu.buildFromTemplate(template));
+}
+
+function createTray() {
+  const iconPath = resolveAsset('tray.png') || resolveAsset('icon.png');
+  const icon = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  tray = new Tray(icon.isEmpty() ? icon : icon.resize({ width: 16, height: 16 }));
+  tray.setToolTip('NextPrintShare Client');
+
+  rebuildTrayMenu();
   tray.on('double-click', () => showMainWindow());
 }
 
@@ -397,7 +432,7 @@ function createWindow() {
     height: 700,
     minWidth: 760,
     minHeight: 560,
-    title: 'NextPrintShare Client v2.0',
+    title: `NextPrintShare Client v${app.getVersion()}`,
     icon: iconPath || undefined,
     autoHideMenuBar: true,
     webPreferences: {
@@ -595,6 +630,11 @@ function setupIpc() {
   }));
 
   ipcMain.handle('get-relay-logs', () => relayLogs);
+
+  ipcMain.handle('get-update-state', () => (clientUpdater ? clientUpdater.getState() : null));
+  ipcMain.handle('check-for-updates', async () => (clientUpdater ? clientUpdater.checkForUpdates({ manual: true }) : null));
+  ipcMain.handle('install-update-now', async () => (clientUpdater ? clientUpdater.installNow() : false));
+  ipcMain.handle('set-auto-update', (_event, enabled) => (clientUpdater ? clientUpdater.setAutoUpdate(Boolean(enabled)) : null));
 
   ipcMain.handle('check-bridge', async (_event, { bridgeUrl }) => {
     try {
@@ -1252,10 +1292,49 @@ app.whenReady().then(async () => {
     console.warn('[Client Desktop] Gagal memulai local IPP relay:', err.message);
   }
   setupIpc();
+
+  clientUpdater = createClientUpdater({
+    loadPrefs: loadClientPrefs,
+    savePrefs: saveClientPrefs,
+    isWindowVisible: () => Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible()),
+    onNotify: notifyDesktop,
+    onStateChange: (updState) => {
+      rebuildTrayMenu();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('update-state', updState);
+      }
+    },
+    onBeforeQuitForUpdate: () => {
+      isQuitting = true;
+    },
+    onBeforeInstall: async () => {
+      isQuitting = true;
+      if (ippRelay) {
+        try {
+          await ippRelay.stop();
+        } catch {}
+      }
+      if (activeBrowser && typeof activeBrowser.stop === 'function') {
+        try {
+          activeBrowser.stop();
+        } catch {}
+      }
+      if (bonjour && typeof bonjour.destroy === 'function') {
+        try {
+          bonjour.destroy();
+        } catch {}
+      }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.destroy();
+      }
+    },
+  });
+
   createTray();
   if (!process.argv.includes('--hidden')) {
     createWindow();
   }
+  clientUpdater.startAutoCheck();
 
   const refreshAllTokens = async () => {
     const store = readStore();
@@ -1272,6 +1351,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  clientUpdater?.stopAutoCheck();
   if (ippRelay) {
     void ippRelay.stop();
   }

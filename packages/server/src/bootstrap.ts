@@ -4,12 +4,43 @@ import os from 'node:os';
 import { FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { buildApp } from './app.js';
-import { closeDatabase, getDataDir, getHostSettings, initDatabase, saveHostSettings } from './db/index.js';
+import { closeDatabase, getDataDir, getDatabase, getHostSettings, initDatabase, saveHostSettings } from './db/index.js';
 import { startMdnsAnnouncer, stopMdnsAnnouncer } from './discovery/mdns.js';
 import { TunnelManager } from './tunnel/index.js';
 import { eventBus } from './services/events.js';
 
 export { eventBus, TunnelManager, getHostSettings, saveHostSettings, getDataDir };
+
+export interface HostUpdateState {
+  supported: boolean;
+  status: 'idle' | 'checking' | 'available' | 'downloading' | 'downloaded' | 'up-to-date' | 'error';
+  currentVersion: string;
+  latestVersion: string | null;
+  progress: number;
+  autoUpdate: boolean;
+  lastCheckedAt: string | null;
+  error: string | null;
+  releaseUrl: string;
+}
+
+export interface HostUpdaterController {
+  getState: () => HostUpdateState;
+  checkNow: () => Promise<HostUpdateState>;
+  setAutoUpdate: (enabled: boolean) => HostUpdateState;
+  installNow: () => Promise<boolean>;
+}
+
+export function getActiveJobCount(): number {
+  try {
+    const db = getDatabase();
+    const row = db
+      .prepare("SELECT COUNT(*) as c FROM print_jobs WHERE status IN ('queued', 'processing')")
+      .get() as { c: number } | undefined;
+    return row?.c || 0;
+  } catch {
+    return 0;
+  }
+}
 
 export interface ServerBootstrapOptions {
   port?: number;
@@ -19,6 +50,7 @@ export interface ServerBootstrapOptions {
   cloudflaredPath?: string;
   enableMdns?: boolean;
   enableAutoTunnel?: boolean;
+  updaterController?: HostUpdaterController;
 }
 
 export interface RunningServerHandle {
@@ -82,6 +114,9 @@ export async function startNextPrintShareServer(opts: ServerBootstrapOptions = {
   const app = await buildApp({
     uploadDir: path.join(resolvedDataDir, 'uploads')
   });
+  if (opts.updaterController) {
+    (app as any).updaterController = opts.updaterController;
+  }
 
   const webDistPath = resolveWebDistPath(opts.webDistDir);
   if (webDistPath) {
