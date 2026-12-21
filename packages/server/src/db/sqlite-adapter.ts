@@ -34,7 +34,14 @@ export function openSqliteDatabase(dbPath: string, forceDriver?: 'native' | 'was
       return {
         driver: 'native',
         exec: (sql: string) => nativeDb.exec(sql),
-        prepare: (sql: string) => nativeDb.prepare(sql),
+        prepare: (sql: string): SqliteStatement => {
+          const stmt = nativeDb.prepare(sql);
+          return {
+            run: (...params: any[]) => stmt.run(...normalizeParams(params)),
+            get: (...params: any[]) => stmt.get(...normalizeParams(params)),
+            all: (...params: any[]) => stmt.all(...normalizeParams(params))
+          };
+        },
         close: () => nativeDb.close()
       };
     } catch (err) {

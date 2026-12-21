@@ -7,8 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Tag rilis opsional jika dijalankan manual (contoh: v2.1.0)'
-        required: false
+        description: 'Tag rilis wajib jika dijalankan manual (contoh: v2.1.0)'
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -16,10 +17,37 @@ permissions:
 jobs:
   release-windows:
     runs-on: windows-latest
+    env:
+      CSC_IDENTITY_AUTO_DISCOVERY: false
+      CLOUDFLARED_VERSION: 2026.10.6
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Validate release tag and package versions
+        id: meta
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag_name || github.ref_name }}".Trim()
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Invalid release tag '$tag'. Expected semantic version tag like v2.1.0."
+          }
+          $expectedVersion = $Matches[1]
+          $manifests = @(
+            "package.json",
+            "packages/host-desktop/package.json",
+            "packages/client-desktop/package.json"
+          )
+          foreach ($m in $manifests) {
+            $pkg = Get-Content $m -Raw | ConvertFrom-Json
+            if ($pkg.version -ne $expectedVersion) {
+              throw "Version mismatch in ${m}: found '$($pkg.version)', expected '$expectedVersion' for tag '$tag'."
+            }
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$expectedVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Validated release tag $tag (version $expectedVersion)."
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -27,20 +55,70 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Cache electron-builder binaries
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/electron-builder/Cache
+          key: electron-builder-win-${{ hashFiles('packages/host-desktop/package.json', 'packages/client-desktop/package.json') }}
+          restore-keys: |
+            electron-builder-win-
+
       - name: Install dependencies
         run: npm ci
 
-      - name: Download cloudflared.exe
+      - name: Syntax check desktop and release scripts
+        shell: pwsh
+        run: |
+          $files = @(
+            Get-ChildItem "packages/host-desktop" -Filter "*.cjs"
+            Get-ChildItem "packages/client-desktop" -Filter "*.cjs"
+            Get-ChildItem "scripts" -Filter "*.mjs"
+          )
+          foreach ($f in $files) {
+            Write-Host "Checking $($f.FullName)"
+            node --check $f.FullName
+            if ($LASTEXITCODE -ne 0) { throw "Syntax check failed for $($f.FullName)" }
+          }
+
+      - name: Download pinned cloudflared.exe
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path "packages/server/bin" | Out-Null
-          Invoke-WebRequest -Uri "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe" -OutFile "packages/server/bin/cloudflared.exe"
+          $outFile = "packages/server/bin/cloudflared.exe"
+          $uri = "https://github.com/cloudflare/cloudflared/releases/download/$($env:CLOUDFLARED_VERSION)/cloudflared-windows-amd64.exe"
+          $ok = $false
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+              Invoke-WebRequest -Uri $uri -OutFile $outFile -UseBasicParsing
+              $size = (Get-Item $outFile).Length
+              $bytes = [System.IO.File]::ReadAllBytes($outFile)
+              if ($size -gt 10MB -and $bytes[0] -eq 0x4D -and $bytes[1] -eq 0x5A) {
+                $ok = $true
+                break
+              }
+              throw "Downloaded cloudflared.exe failed PE/size validation (size=$size)."
+            } catch {
+              Write-Warning "Attempt $attempt failed: $($_.Exception.Message)"
+              Start-Sleep -Seconds (3 * $attempt)
+            }
+          }
+          if (-not $ok) { throw "Failed to download valid cloudflared.exe from $uri" }
+          $hash = (Get-FileHash -Path $outFile -Algorithm SHA256).Hash
+          Write-Host "cloudflared.exe $($env:CLOUDFLARED_VERSION) ready (SHA256: $hash)"
 
       - name: Build common, server, and web
         run: npm run build:all
 
       - name: Run server test suite
         run: npm test
+
+      - name: Run Wasmer Bridge test suite
+        shell: pwsh
+        run: |
+          if (Test-Path "packages/bridge-wasmer/requirements.txt") {
+            python -m pip install --quiet -r packages/bridge-wasmer/requirements.txt
+          }
+          python -m unittest discover -s packages/bridge-wasmer -p "test_*.py" -v
 
       - name: Build Host Desktop installer & host.yml
         run: npm run pack:host
@@ -51,27 +129,22 @@ jobs:
       - name: Stage release artifacts
         shell: pwsh
         run: |
+          $version = "${{ steps.meta.outputs.version }}"
           $stage = "release-assets"
           if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
 
           $required = @(
             "packages/host-desktop/dist-installer/host.yml",
-            "packages/client-desktop/dist-installer/client.yml"
+            "packages/client-desktop/dist-installer/client.yml",
+            "packages/host-desktop/dist-installer/NextPrintShare-Host-Setup-$version.exe",
+            "packages/host-desktop/dist-installer/NextPrintShare-Host-Setup-$version.exe.blockmap",
+            "packages/client-desktop/dist-installer/NextPrintShare-Client-Setup-$version.exe",
+            "packages/client-desktop/dist-installer/NextPrintShare-Client-Setup-$version.exe.blockmap"
           )
           foreach ($f in $required) {
-            if (-not (Test-Path $f)) { throw "Missing required update metadata: $f" }
+            if (-not (Test-Path $f)) { throw "Missing required release artifact: $f" }
             Copy-Item $f -Destination $stage
-          }
-
-          $hostExe = Get-ChildItem "packages/host-desktop/dist-installer" -Filter "NextPrintShare-Host-Setup-*.exe" | Select-Object -First 1
-          $hostBlock = Get-ChildItem "packages/host-desktop/dist-installer" -Filter "NextPrintShare-Host-Setup-*.exe.blockmap" | Select-Object -First 1
-          $clientExe = Get-ChildItem "packages/client-desktop/dist-installer" -Filter "NextPrintShare-Client-Setup-*.exe" | Select-Object -First 1
-          $clientBlock = Get-ChildItem "packages/client-desktop/dist-installer" -Filter "NextPrintShare-Client-Setup-*.exe.blockmap" | Select-Object -First 1
-
-          foreach ($item in @($hostExe, $hostBlock, $clientExe, $clientBlock)) {
-            if ($null -eq $item) { throw "Missing expected installer or blockmap artifact." }
-            Copy-Item $item.FullName -Destination $stage
           }
 
           Get-ChildItem $stage | Select-Object Name, Length
@@ -79,7 +152,7 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag_name || github.ref_name }}
+          tag_name: ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: release-assets/*

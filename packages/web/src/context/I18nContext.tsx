@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useState } from 'react';
+import React, { createContext, useContext, useEffect, useState } from 'react';
 
 export type Lang = 'id' | 'en';
 
@@ -9,12 +9,20 @@ const DICT = {
     tabScan: 'Scan',
     tabQueue: 'Antrean',
     tabAdmin: 'Manajemen Host',
+    navWorkspace: 'Workspace',
+    navSystem: 'Sistem',
     statusOnline: 'Online (Tunnel)',
     statusLocal: 'Lokal (WiFi)',
     liveConnected: 'Live',
     pairDevice: 'Hubungkan HP / Klien',
     quota: 'Kuota',
     logout: 'Keluar',
+    shortPassword: 'Sandi',
+    menuLabel: 'Menu',
+    closeMenu: 'Tutup menu',
+    openNavMenu: 'Buka menu navigasi',
+    expandSidebar: 'Perluas sidebar',
+    collapseSidebar: 'Perkecil sidebar',
     loginTitle: 'Masuk ke NextPrintShare',
     loginSubtitle: 'Akses printer dan scanner host dengan aman',
     loginTabPass: 'Akun & Sandi',
@@ -31,6 +39,7 @@ const DICT = {
     dropHint: 'Seret atau klik untuk memilih PDF, Foto, atau TXT/DOCX',
     dropSubHint: 'Mendukung multi-file (Maks. 50 MB per berkas)',
     printSettings: 'Pengaturan Cetak',
+    advancedOptions: 'Opsi Lanjutan & Preset',
     presets: 'Preset Cepat',
     savePreset: 'Simpan Preset',
     copies: 'Jumlah Salinan',
@@ -53,7 +62,28 @@ const DICT = {
     printing: 'Memproses & Mencetak...',
     livePreview: 'Pratinjau Cetak (Live Preview)',
     defaultPwdWarning: 'Akun admin masih menggunakan kata sandi bawaan. Demi keamanan akses online, segera ganti kata sandi Anda.',
-    changePassword: 'Ganti Sandi'
+    changePassword: 'Ganti Sandi',
+    queueTitle: 'Antrean & Riwayat Cetak',
+    queueSearchPlaceholder: 'Cari berkas / pengguna...',
+    queueEmpty: 'Tidak ada riwayat cetak yang sesuai filter.',
+    statusQueued: 'Dalam Antrean',
+    statusProcessing: 'Sedang Mencetak',
+    statusCompleted: 'Selesai',
+    statusFailed: 'Gagal',
+    statusCancelled: 'Dibatalkan',
+    statusHeldForPin: 'Tertahan PIN',
+    statusPendingApproval: 'Menunggu Persetujuan',
+    scanTitle: 'Pemindai Dokumen (Scan)',
+    scanNoPermission: 'Akun Anda tidak memiliki izin untuk menggunakan fitur pemindaian (Scan). Hubungi Admin Host untuk mengaktifkan izin scan.',
+    scanNow: 'Pindai Sekarang',
+    scanning: 'Memindai...',
+    cancel: 'Batal',
+    close: 'Tutup',
+    save: 'Simpan',
+    connectingHost: 'Menghubungkan ke PC Host',
+    hostOffline: 'PC Host Sedang Offline',
+    retryConnect: 'Coba Hubungkan Ulang',
+    verifyingSession: 'Memverifikasi sesi Anda...'
   },
   en: {
     appSubtitle: 'Local & Online Print & Scan Server',
@@ -61,12 +91,20 @@ const DICT = {
     tabScan: 'Scan',
     tabQueue: 'Queue',
     tabAdmin: 'Host Admin',
+    navWorkspace: 'Workspace',
+    navSystem: 'System',
     statusOnline: 'Online (Tunnel)',
     statusLocal: 'Local (WiFi)',
     liveConnected: 'Live',
     pairDevice: 'Pair Device',
     quota: 'Quota',
     logout: 'Logout',
+    shortPassword: 'Password',
+    menuLabel: 'Menu',
+    closeMenu: 'Close menu',
+    openNavMenu: 'Open navigation menu',
+    expandSidebar: 'Expand sidebar',
+    collapseSidebar: 'Collapse sidebar',
     loginTitle: 'Sign in to NextPrintShare',
     loginSubtitle: 'Securely access host printers and scanners',
     loginTabPass: 'Account',
@@ -83,6 +121,7 @@ const DICT = {
     dropHint: 'Drag & drop or click to choose PDF, Images, or TXT/DOCX',
     dropSubHint: 'Supports multiple files (Max 50 MB each)',
     printSettings: 'Print Settings',
+    advancedOptions: 'Advanced Options & Presets',
     presets: 'Quick Presets',
     savePreset: 'Save Preset',
     copies: 'Copies',
@@ -105,7 +144,28 @@ const DICT = {
     printing: 'Processing & Printing...',
     livePreview: 'Live Print Preview',
     defaultPwdWarning: 'The admin account still uses the default password. Change it now before enabling online access.',
-    changePassword: 'Change Password'
+    changePassword: 'Change Password',
+    queueTitle: 'Print Queue & History',
+    queueSearchPlaceholder: 'Search file / user...',
+    queueEmpty: 'No print jobs match the current filter.',
+    statusQueued: 'Queued',
+    statusProcessing: 'Printing',
+    statusCompleted: 'Completed',
+    statusFailed: 'Failed',
+    statusCancelled: 'Cancelled',
+    statusHeldForPin: 'Held (PIN)',
+    statusPendingApproval: 'Pending Approval',
+    scanTitle: 'Document Scanner (Scan)',
+    scanNoPermission: 'Your account does not have permission to scan documents. Contact the Host Admin to enable scan access.',
+    scanNow: 'Scan Now',
+    scanning: 'Scanning...',
+    cancel: 'Cancel',
+    close: 'Close',
+    save: 'Save',
+    connectingHost: 'Connecting to Host PC',
+    hostOffline: 'Host PC is Offline',
+    retryConnect: 'Retry Connection',
+    verifyingSession: 'Verifying your session...'
   }
 } as const;
 
@@ -125,6 +185,10 @@ export function I18nProvider({ children }: { children: React.ReactNode }) {
     const saved = localStorage.getItem('nps_lang');
     return saved === 'en' ? 'en' : 'id';
   });
+
+  useEffect(() => {
+    document.documentElement.lang = lang;
+  }, [lang]);
 
   const setLang = (next: Lang) => {
     setLangState(next);

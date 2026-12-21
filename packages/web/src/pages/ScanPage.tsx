@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   Scan as ScanIcon,
   Download,
@@ -7,19 +7,27 @@ import {
   Printer as PrinterIcon,
   Plus,
   CopyCheck,
-  FileText
+  FileText,
+  ShieldAlert
 } from 'lucide-react';
-import { Printer, ScanJob, Scanner } from '../types';
+import { Printer, ScanJob, Scanner, UserProfile } from '../types';
 import { apiFetch, withTokenQuery } from '../services/api';
 import { useToast } from '../components/Toast';
+import { useI18n } from '../context/I18nContext';
+import { parseSqliteUtc } from '../utils/date';
 
 interface ScanPageProps {
+  user: UserProfile;
   printers: Printer[];
+  refreshTrigger?: number;
   onRefreshQueue?: () => void;
 }
 
-export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
+export function ScanPage({ user, printers, refreshTrigger = 0, onRefreshQueue }: ScanPageProps) {
   const { showToast } = useToast();
+  const { t } = useI18n();
+  const canScan = user.role === 'admin' || user.canScan !== false;
+
   const [scanners, setScanners] = useState<Scanner[]>([]);
   const [selectedScannerId, setSelectedScannerId] = useState('');
   const [loadingScanners, setLoadingScanners] = useState(false);
@@ -40,48 +48,88 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
 
   const [history, setHistory] = useState<ScanJob[]>([]);
   const [copyTargetPrinterId, setCopyTargetPrinterId] = useState('');
+  const [copyCopies, setCopyCopies] = useState(1);
+  const [copyPaperSize, setCopyPaperSize] = useState('A4');
+  const [copyColorMode, setCopyColorMode] = useState<'color' | 'monochrome'>('color');
   const [copyingJobId, setCopyingJobId] = useState<string | null>(null);
 
-  const fetchScanners = async () => {
+  const usablePrinters = printers.filter(p => p.isEnabled && p.canPrint !== false);
+  const selectedScanner = scanners.find(s => s.id === selectedScannerId) || null;
+
+  const fetchScanners = useCallback(async (forceRefresh = false) => {
     setLoadingScanners(true);
     try {
-      const data = await apiFetch('/api/v1/scanners');
+      const data = await apiFetch(`/api/v1/scanners${forceRefresh ? '?refresh=1' : ''}`);
       if (data.success && Array.isArray(data.scanners)) {
         const enabledOnly = data.scanners.filter((s: Scanner) => s.isEnabled);
         setScanners(enabledOnly);
-        if (!selectedScannerId && enabledOnly.length > 0) {
-          setSelectedScannerId(enabledOnly[0].id);
-        }
+        setSelectedScannerId(prev => {
+          if (prev && enabledOnly.some((s: Scanner) => s.id === prev)) return prev;
+          return enabledOnly[0]?.id || '';
+        });
       }
     } catch {
       showToast('error', 'Gagal memuat daftar scanner.');
     } finally {
       setLoadingScanners(false);
     }
-  };
+  }, [showToast]);
 
-  const fetchHistory = async () => {
+  const fetchHistory = useCallback(async () => {
     try {
       const data = await apiFetch('/api/v1/jobs/scan');
       if (data.success && Array.isArray(data.jobs)) {
         setHistory(data.jobs);
       }
     } catch {}
-  };
-
-  useEffect(() => {
-    fetchScanners();
-    fetchHistory();
   }, []);
 
   useEffect(() => {
-    if (!copyTargetPrinterId && printers.length > 0) {
-      const enabled = printers.find(p => p.isEnabled && p.canPrint !== false) || printers[0];
-      if (enabled) setCopyTargetPrinterId(enabled.id);
+    if (!canScan) return;
+    void fetchScanners();
+    void fetchHistory();
+  }, [canScan, fetchScanners, fetchHistory]);
+
+  useEffect(() => {
+    if (!canScan || refreshTrigger === 0) return;
+    void fetchScanners();
+    void fetchHistory();
+  }, [canScan, refreshTrigger, fetchScanners, fetchHistory]);
+
+  useEffect(() => {
+    if (usablePrinters.length === 0) {
+      setCopyTargetPrinterId('');
+      return;
     }
-  }, [printers]);
+    if (!usablePrinters.some(p => p.id === copyTargetPrinterId)) {
+      const fallback = usablePrinters.find(p => p.isDefault) || usablePrinters[0];
+      if (fallback) setCopyTargetPrinterId(fallback.id);
+    }
+  }, [usablePrinters, copyTargetPrinterId]);
+
+  // Enforce selected scanner capabilities
+  useEffect(() => {
+    if (!selectedScanner) return;
+    const caps = selectedScanner.capabilities;
+    if (caps.resolutionsDpi.length > 0 && !caps.resolutionsDpi.includes(resolutionDpi)) {
+      setResolutionDpi(caps.resolutionsDpi[0]);
+    }
+    if (caps.colorModes.length > 0 && !caps.colorModes.includes(colorMode)) {
+      setColorMode(caps.colorModes[0]);
+    }
+    if (caps.formats.length > 0 && !caps.formats.includes(outputFormat)) {
+      setOutputFormat(caps.formats[0]);
+    }
+    if (caps.sources.length > 0 && !caps.sources.includes(source)) {
+      setSource(caps.sources[0]);
+    }
+  }, [selectedScanner, resolutionDpi, colorMode, outputFormat, source]);
 
   const executeScan = async (appendToJobId?: string) => {
+    if (!canScan) {
+      showToast('error', t('scanNoPermission'));
+      return;
+    }
     if (!selectedScannerId) {
       showToast('error', 'Pilih scanner terlebih dahulu.');
       return;
@@ -108,7 +156,7 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
           pageCount: appendToJobId && prev ? prev.pageCount + 1 : 1
         }));
         showToast('success', data.message || 'Pemindaian selesai!');
-        fetchHistory();
+        void fetchHistory();
       } else {
         showToast('error', data.message || 'Pemindaian gagal.');
       }
@@ -130,7 +178,11 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
         method: 'POST',
         body: JSON.stringify({
           printerId: copyTargetPrinterId,
-          options: { copies: 1, paperSize: 'A4', colorMode: colorMode === 'color' ? 'color' : 'monochrome' }
+          options: {
+            copies: Math.max(1, Math.min(99, copyCopies)),
+            paperSize: copyPaperSize,
+            colorMode: copyColorMode
+          }
         })
       });
       if (data.success) {
@@ -146,17 +198,40 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
     }
   };
 
+  if (!canScan) {
+    return (
+      <div className="card" style={{ maxWidth: 520, margin: '2rem auto', textAlign: 'center', padding: '2rem' }}>
+        <ShieldAlert size={36} color="var(--warning-text)" style={{ margin: '0 auto 0.75rem' }} aria-hidden="true" />
+        <h2 style={{ fontSize: '1.1rem', fontWeight: 700, marginBottom: '0.45rem' }}>{t('scanTitle')}</h2>
+        <p style={{ fontSize: '0.88rem', color: 'var(--text-secondary)' }}>{t('scanNoPermission')}</p>
+      </div>
+    );
+  }
+
+  const availableDpi = selectedScanner?.capabilities.resolutionsDpi.length
+    ? selectedScanner.capabilities.resolutionsDpi
+    : [150, 300, 600];
+  const availableColors = selectedScanner?.capabilities.colorModes.length
+    ? selectedScanner.capabilities.colorModes
+    : (['color', 'grayscale', 'monochrome'] as const);
+  const availableFormats = selectedScanner?.capabilities.formats.length
+    ? selectedScanner.capabilities.formats
+    : (['pdf', 'png', 'jpg'] as const);
+  const availableSources = selectedScanner?.capabilities.sources.length
+    ? selectedScanner.capabilities.sources
+    : (['flatbed', 'adf'] as const);
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       <div className="grid-2" style={{ alignItems: 'start' }}>
         {/* Left: Scanner Selection & Settings */}
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-            <h3 style={{ fontSize: '1.05rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-              <ScanIcon size={18} color="var(--primary)" /> Pemindai Dokumen (Scan)
-            </h3>
-            <button type="button" onClick={fetchScanners} className="btn btn-outline btn-sm">
-              <RefreshCw size={13} className={loadingScanners ? 'animate-spin' : ''} /> Segarkan
+            <h2 style={{ fontSize: '1.05rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
+              <ScanIcon size={18} color="var(--primary)" aria-hidden="true" /> {t('scanTitle')}
+            </h2>
+            <button type="button" onClick={() => void fetchScanners(true)} className="btn btn-outline btn-sm">
+              <RefreshCw size={13} className={loadingScanners ? 'animate-spin' : ''} aria-hidden="true" /> {t('refresh')}
             </button>
           </div>
 
@@ -203,42 +278,45 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
 
           <div className="grid-form-2">
             <div className="form-group">
-              <label className="form-label">Resolusi (DPI)</label>
-              <select className="form-control" value={resolutionDpi} onChange={e => setResolutionDpi(Number(e.target.value))}>
-                <option value={150}>150 DPI (Cepat)</option>
-                <option value={300}>300 DPI (Standar)</option>
-                <option value={600}>600 DPI (Tinggi)</option>
+              <label htmlFor="scanDpiSelect" className="form-label">Resolusi (DPI)</label>
+              <select id="scanDpiSelect" className="form-control" value={resolutionDpi} onChange={e => setResolutionDpi(Number(e.target.value))}>
+                {availableDpi.map(dpi => (
+                  <option key={dpi} value={dpi}>
+                    {dpi} DPI {dpi <= 150 ? '(Cepat)' : dpi === 300 ? '(Standar)' : '(Tinggi)'}
+                  </option>
+                ))}
               </select>
             </div>
             <div className="form-group">
-              <label className="form-label">Mode Warna</label>
-              <select className="form-control" value={colorMode} onChange={e => setColorMode(e.target.value as any)}>
-                <option value="color">Berwarna (Color)</option>
-                <option value="grayscale">Abu-abu (Grayscale)</option>
-                <option value="monochrome">Hitam Putih (B&W)</option>
+              <label htmlFor="scanColorSelect" className="form-label">Mode Warna</label>
+              <select id="scanColorSelect" className="form-control" value={colorMode} onChange={e => setColorMode(e.target.value as 'color' | 'grayscale' | 'monochrome')}>
+                {availableColors.includes('color') && <option value="color">Berwarna (Color)</option>}
+                {availableColors.includes('grayscale') && <option value="grayscale">Abu-abu (Grayscale)</option>}
+                {availableColors.includes('monochrome') && <option value="monochrome">Hitam Putih (B&W)</option>}
               </select>
             </div>
           </div>
 
           <div className="grid-form-2">
             <div className="form-group">
-              <label className="form-label">Format Berkas</label>
+              <label htmlFor="scanFormatSelect" className="form-label">Format Berkas</label>
               <select
+                id="scanFormatSelect"
                 className="form-control"
                 value={multiPageMode ? 'pdf' : outputFormat}
                 disabled={multiPageMode}
-                onChange={e => setOutputFormat(e.target.value as any)}
+                onChange={e => setOutputFormat(e.target.value as 'pdf' | 'png' | 'jpg')}
               >
-                <option value="pdf">Dokumen PDF</option>
-                <option value="png">Gambar PNG</option>
-                <option value="jpg">Gambar JPG</option>
+                {availableFormats.includes('pdf') && <option value="pdf">Dokumen PDF</option>}
+                {availableFormats.includes('png') && <option value="png">Gambar PNG</option>}
+                {availableFormats.includes('jpg') && <option value="jpg">Gambar JPG</option>}
               </select>
             </div>
             <div className="form-group">
-              <label className="form-label">Sumber Kertas</label>
-              <select className="form-control" value={source} onChange={e => setSource(e.target.value as any)}>
-                <option value="flatbed">Kaca Scanner (Flatbed)</option>
-                <option value="adf">Pengumpan Otomatis (ADF)</option>
+              <label htmlFor="scanSourceSelect" className="form-label">Sumber Kertas</label>
+              <select id="scanSourceSelect" className="form-control" value={source} onChange={e => setSource(e.target.value as 'flatbed' | 'adf')}>
+                {availableSources.includes('flatbed') && <option value="flatbed">Kaca Scanner (Flatbed)</option>}
+                {availableSources.includes('adf') && <option value="adf">Pengumpan Otomatis (ADF)</option>}
               </select>
             </div>
           </div>
@@ -260,22 +338,22 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
             <button
               type="button"
               disabled={isScanning || !selectedScannerId}
-              onClick={() => executeScan()}
+              onClick={() => void executeScan()}
               className="btn btn-primary"
               style={{ flex: 1 }}
             >
-              {isScanning ? <Loader2 size={18} className="animate-spin" /> : <ScanIcon size={18} />}
-              {isScanning ? 'Memindai...' : multiPageMode && activeScanResult ? 'Mulai Dokumen Baru' : 'Pindai Sekarang'}
+              {isScanning ? <Loader2 size={18} className="animate-spin" aria-hidden="true" /> : <ScanIcon size={18} aria-hidden="true" />}
+              {isScanning ? t('scanning') : multiPageMode && activeScanResult ? 'Mulai Dokumen Baru' : t('scanNow')}
             </button>
 
             {multiPageMode && activeScanResult && activeScanResult.format === 'pdf' && (
               <button
                 type="button"
                 disabled={isScanning}
-                onClick={() => executeScan(activeScanResult.jobId)}
+                onClick={() => void executeScan(activeScanResult.jobId)}
                 className="btn btn-outline"
               >
-                <Plus size={16} /> Tambah Halaman ({activeScanResult.pageCount + 1})
+                <Plus size={16} aria-hidden="true" /> Tambah Halaman ({activeScanResult.pageCount + 1})
               </button>
             )}
           </div>
@@ -284,7 +362,7 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
         {/* Right: Active Scan Result & Digital Photocopy */}
         <div className="card">
           <h3 style={{ fontSize: '1.05rem', fontWeight: 700, marginBottom: '0.9rem', display: 'flex', alignItems: 'center', gap: '0.45rem' }}>
-            <FileText size={18} color="var(--primary)" /> Hasil Pemindaian &amp; Fotokopi Digital
+            <FileText size={18} color="var(--primary)" aria-hidden="true" /> Hasil Pemindaian &amp; Fotokopi Digital
           </h3>
 
           {activeScanResult ? (
@@ -298,7 +376,7 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
                   download={`scan_${activeScanResult.jobId}.${activeScanResult.format}`}
                   className="btn btn-primary btn-sm"
                 >
-                  <Download size={14} /> Unduh Berkas
+                  <Download size={14} aria-hidden="true" /> Unduh Berkas
                 </a>
               </div>
 
@@ -317,32 +395,79 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
               )}
 
               {/* Digital Photocopy */}
-              <div className="card-subtle" style={{ marginTop: '0.9rem' }}>
-                <div style={{ fontSize: '0.82rem', fontWeight: 700, marginBottom: '0.45rem', display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
-                  <CopyCheck size={15} color="var(--primary)" /> Fotokopi Digital (Langsung Cetak ke Printer)
+              <div className="card-subtle" style={{ marginTop: '0.9rem', display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
+                <div style={{ fontSize: '0.82rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.4rem' }}>
+                  <CopyCheck size={15} color="var(--primary)" aria-hidden="true" /> Fotokopi Digital (Langsung Cetak ke Printer)
                 </div>
-                <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-                  <select
-                    className="form-control"
-                    style={{ flex: 1, minWidth: 170 }}
-                    value={copyTargetPrinterId}
-                    onChange={e => setCopyTargetPrinterId(e.target.value)}
-                  >
-                    {printers.map(p => (
-                      <option key={p.id} value={p.id} disabled={!p.isEnabled}>
-                        {p.displayName}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={copyingJobId === activeScanResult.jobId}
-                    onClick={() => handleDigitalPhotocopy(activeScanResult.jobId)}
-                    className="btn btn-primary btn-sm"
-                  >
-                    <PrinterIcon size={14} /> {copyingJobId === activeScanResult.jobId ? 'Mencetak...' : 'Cetak Hasil Scan'}
-                  </button>
+                <div className="grid-form-2" style={{ gap: '0.5rem' }}>
+                  <div>
+                    <label htmlFor="copyPrinterSelect" className="form-label">Printer Tujuan</label>
+                    <select
+                      id="copyPrinterSelect"
+                      className="form-control"
+                      value={copyTargetPrinterId}
+                      onChange={e => setCopyTargetPrinterId(e.target.value)}
+                    >
+                      {usablePrinters.length === 0 ? (
+                        <option value="">Tidak ada printer aktif</option>
+                      ) : (
+                        usablePrinters.map(p => (
+                          <option key={p.id} value={p.id}>{p.displayName}</option>
+                        ))
+                      )}
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="copyPaperSelect" className="form-label">Kertas</label>
+                    <select
+                      id="copyPaperSelect"
+                      className="form-control"
+                      value={copyPaperSize}
+                      onChange={e => setCopyPaperSize(e.target.value)}
+                    >
+                      <option value="A4">A4</option>
+                      <option value="F4">F4 / Folio</option>
+                      <option value="Letter">Letter</option>
+                      <option value="Legal">Legal</option>
+                    </select>
+                  </div>
                 </div>
+                <div className="grid-form-2" style={{ gap: '0.5rem' }}>
+                  <div>
+                    <label htmlFor="copyCopiesInput" className="form-label">Salinan</label>
+                    <input
+                      id="copyCopiesInput"
+                      type="number"
+                      min={1}
+                      max={99}
+                      className="form-control"
+                      value={copyCopies}
+                      onChange={e => setCopyCopies(Math.max(1, Math.min(99, parseInt(e.target.value, 10) || 1)))}
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="copyColorSelect" className="form-label">Warna Cetak</label>
+                    <select
+                      id="copyColorSelect"
+                      className="form-control"
+                      value={copyColorMode}
+                      onChange={e => setCopyColorMode(e.target.value as 'color' | 'monochrome')}
+                    >
+                      <option value="color">Berwarna</option>
+                      <option value="monochrome">Hitam Putih</option>
+                    </select>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={!copyTargetPrinterId || copyingJobId === activeScanResult.jobId}
+                  onClick={() => void handleDigitalPhotocopy(activeScanResult.jobId)}
+                  className="btn btn-primary btn-sm"
+                  style={{ width: '100%' }}
+                >
+                  <PrinterIcon size={14} aria-hidden="true" />{' '}
+                  {copyingJobId === activeScanResult.jobId ? 'Mencetak...' : `Cetak Hasil Scan (${copyCopies}x)`}
+                </button>
               </div>
             </div>
           ) : (
@@ -357,8 +482,8 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
       <div className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.9rem' }}>
           <h3 style={{ fontSize: '1rem', fontWeight: 700 }}>Riwayat Pemindaian Terbaru</h3>
-          <button type="button" onClick={fetchHistory} className="btn btn-outline btn-sm">
-            <RefreshCw size={13} /> Segarkan
+          <button type="button" onClick={() => void fetchHistory()} className="btn btn-outline btn-sm">
+            <RefreshCw size={13} aria-hidden="true" /> {t('refresh')}
           </button>
         </div>
 
@@ -381,10 +506,10 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
               <tbody>
                 {history.map(item => (
                   <tr key={item.id}>
-                    <td>{new Date(item.created_at).toLocaleString('id-ID')}</td>
+                    <td>{parseSqliteUtc(item.created_at).toLocaleString('id-ID')}</td>
                     <td>{item.scanner_display_name || item.scanner_id}</td>
                     <td>
-                      {item.resolution_dpi} DPI • {item.output_format.toUpperCase()}
+                      {item.resolution_dpi} DPI · {item.output_format.toUpperCase()}
                     </td>
                     <td>{(item.file_size / 1024).toFixed(1)} KB</td>
                     <td>
@@ -395,15 +520,15 @@ export function ScanPage({ printers, onRefreshQueue }: ScanPageProps) {
                             download={`scan_${item.id}.${item.output_format}`}
                             className="btn btn-outline btn-sm"
                           >
-                            <Download size={13} /> Unduh
+                            <Download size={13} aria-hidden="true" /> Unduh
                           </a>
                           <button
                             type="button"
-                            onClick={() => handleDigitalPhotocopy(item.id)}
-                            disabled={copyingJobId === item.id}
+                            onClick={() => void handleDigitalPhotocopy(item.id)}
+                            disabled={!copyTargetPrinterId || copyingJobId === item.id}
                             className="btn btn-primary btn-sm"
                           >
-                            <PrinterIcon size={13} /> Fotokopi
+                            <PrinterIcon size={13} aria-hidden="true" /> Fotokopi
                           </button>
                         </div>
                       ) : (

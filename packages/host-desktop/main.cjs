@@ -9,12 +9,53 @@ let serverHandle = null;
 let lastServerError = null;
 let listenersAttached = false;
 let hostUpdater = null;
+let isQuitting = false;
+let isRestarting = false;
+let resolvePatched = false;
+let lastTrayIconPath = null;
+
+const MAX_LOG_BYTES = 2 * 1024 * 1024;
+
+function getLogPath() {
+  return path.join(getDataDir(), 'host-desktop.log');
+}
+
+function appendLog(level, message) {
+  try {
+    const logPath = getLogPath();
+    if (fs.existsSync(logPath)) {
+      const stat = fs.statSync(logPath);
+      if (stat.size >= MAX_LOG_BYTES) {
+        const rotated = `${logPath}.1`;
+        try {
+          if (fs.existsSync(rotated)) fs.unlinkSync(rotated);
+          fs.renameSync(logPath, rotated);
+        } catch {}
+      }
+    }
+    fs.appendFileSync(logPath, `${new Date().toISOString()} [${level}] ${message}\n`, 'utf8');
+  } catch {}
+}
+
+process.on('uncaughtException', err => {
+  appendLog('ERROR', `uncaughtException: ${err?.stack || err}`);
+});
+
+process.on('unhandledRejection', reason => {
+  appendLog('ERROR', `unhandledRejection: ${reason?.stack || reason}`);
+});
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
   app.quit();
   process.exit(0);
 }
+
+app.on('second-instance', () => {
+  const port = serverHandle ? serverHandle.port : (loadPrefs().port || 54321);
+  showDesktopNotification('NextPrintShare Host Sudah Berjalan', `Membuka Web Portal di http://localhost:${port}`);
+  void shell.openExternal(`http://localhost:${port}`);
+});
 
 app.setAppUserModelId('com.nextprintshare.host');
 
@@ -68,7 +109,8 @@ function getTrayIconPath(tunnelEnabled) {
 }
 
 function getLocalUrl() {
-  if (!serverHandle) return 'http://localhost:54321';
+  const fallbackPort = loadPrefs().port || 54321;
+  if (!serverHandle) return `http://localhost:${fallbackPort}`;
   const ip = serverHandle.localIps?.[0] || 'localhost';
   return `http://${ip}:${serverHandle.port}`;
 }
@@ -83,8 +125,9 @@ function rebuildTrayMenu() {
 
   try {
     const iconPath = getTrayIconPath(tunnelStatus.enabled);
-    if (fs.existsSync(iconPath)) {
+    if (iconPath !== lastTrayIconPath && fs.existsSync(iconPath)) {
       tray.setImage(nativeImage.createFromPath(iconPath));
+      lastTrayIconPath = iconPath;
     }
   } catch {}
 
@@ -165,11 +208,17 @@ function rebuildTrayMenu() {
       enabled: Boolean(serverMod && serverHandle),
       click: async () => {
         if (!serverMod || !serverHandle) return;
-        if (tunnelStatus.enabled) {
-          serverMod.TunnelManager.stopTunnel();
-        } else {
-          const settings = serverMod.getHostSettings();
-          await serverMod.TunnelManager.startFromConfig(settings.tunnel, serverHandle.port);
+        try {
+          if (tunnelStatus.enabled) {
+            serverMod.TunnelManager.stopTunnel();
+          } else {
+            const settings = serverMod.getHostSettings();
+            await serverMod.TunnelManager.startFromConfig(settings.tunnel, serverHandle.port);
+          }
+        } catch (err) {
+          const msg = err?.message || String(err);
+          appendLog('ERROR', `Tunnel toggle failed: ${msg}`);
+          showDesktopNotification('Gagal Mengubah Akses Online', msg);
         }
         rebuildTrayMenu();
       }
@@ -184,7 +233,7 @@ function rebuildTrayMenu() {
     {
       label: 'Jalankan Otomatis saat Windows Startup',
       type: 'checkbox',
-      checked: app.getLoginItemSettings().openAtLogin,
+      checked: app.getLoginItemSettings({ args: ['--hidden'] }).openAtLogin,
       click: item => {
         app.setLoginItemSettings({
           openAtLogin: item.checked,
@@ -197,6 +246,16 @@ function rebuildTrayMenu() {
       click: () => shell.openPath(getDataDir())
     },
     {
+      label: 'Buka Log',
+      click: () => {
+        const logPath = getLogPath();
+        if (!fs.existsSync(logPath)) {
+          appendLog('INFO', 'Log file dibuat.');
+        }
+        void shell.openPath(logPath);
+      }
+    },
+    {
       label: 'Pembaruan Otomatis (Auto-Update)',
       type: 'checkbox',
       checked: updateState.autoUpdate !== false,
@@ -207,17 +266,28 @@ function rebuildTrayMenu() {
       click: () => hostUpdater?.checkForUpdates({ manual: true })
     },
     {
-      label: 'Restart Server',
+      label: isRestarting ? 'Memulai Ulang Server...' : 'Restart Server',
+      enabled: !isRestarting,
       click: async () => {
-        await stopEmbeddedServer();
-        await startEmbeddedServer();
+        if (isRestarting) return;
+        isRestarting = true;
+        rebuildTrayMenu();
+        try {
+          await stopEmbeddedServer();
+          await startEmbeddedServer();
+          if (!lastServerError) {
+            showDesktopNotification('Server Dimulai Ulang', `NextPrintShare Host aktif di ${getLocalUrl()}`);
+          }
+        } finally {
+          isRestarting = false;
+          rebuildTrayMenu();
+        }
       }
     },
     { type: 'separator' },
     {
       label: 'Keluar Sepenuhnya',
-      click: async () => {
-        await stopEmbeddedServer();
+      click: () => {
         app.quit();
       }
     }
@@ -269,15 +339,18 @@ async function startEmbeddedServer() {
 
   try {
     if (app.isPackaged) {
-      const Module = require('node:module');
-      const origResolve = Module._resolveFilename;
-      const bundledCommonEntry = path.join(__dirname, 'bundled', 'common', 'dist', 'index.js');
-      Module._resolveFilename = function (request, parent, isMain, options) {
-        if (request === '@nextprintshare/common') {
-          return bundledCommonEntry;
-        }
-        return origResolve.call(this, request, parent, isMain, options);
-      };
+      if (!resolvePatched) {
+        const Module = require('node:module');
+        const origResolve = Module._resolveFilename;
+        const bundledCommonEntry = path.join(__dirname, 'bundled', 'common', 'dist', 'index.js');
+        Module._resolveFilename = function (request, parent, isMain, options) {
+          if (request === '@nextprintshare/common') {
+            return bundledCommonEntry;
+          }
+          return origResolve.call(this, request, parent, isMain, options);
+        };
+        resolvePatched = true;
+      }
       serverMod = require(path.join(__dirname, 'bundled', 'server', 'dist', 'bootstrap.js'));
     } else {
       serverMod = require('@nextprintshare/server/dist/bootstrap.js');
@@ -307,6 +380,7 @@ async function startEmbeddedServer() {
   } catch (err) {
     lastServerError = err?.message || String(err);
     console.error('[Host Desktop] Gagal menjalankan server in-process:', err);
+    appendLog('ERROR', `startEmbeddedServer failed: ${err?.stack || err}`);
     try {
       fs.writeFileSync(path.join(dataDir, 'last-error.log'), `${new Date().toISOString()} ${err?.stack || err}\n`);
     } catch {}
@@ -329,10 +403,11 @@ function createTray() {
   const icon = fs.existsSync(iconPath)
     ? nativeImage.createFromPath(iconPath)
     : nativeImage.createEmpty();
+  lastTrayIconPath = fs.existsSync(iconPath) ? iconPath : null;
 
   tray = new Tray(icon);
   tray.on('double-click', () => {
-    const port = serverHandle ? serverHandle.port : 54321;
+    const port = serverHandle ? serverHandle.port : (loadPrefs().port || 54321);
     shell.openExternal(`http://localhost:${port}`);
   });
   rebuildTrayMenu();
@@ -344,7 +419,7 @@ if (process.platform === 'darwin') {
 
 app.whenReady().then(async () => {
   const prefs = loadPrefs();
-  if (!prefs.startupInitialized && process.env.NEXTPRINTSHARE_NO_STARTUP !== '1') {
+  if (app.isPackaged && !prefs.startupInitialized && process.env.NEXTPRINTSHARE_NO_STARTUP !== '1') {
     app.setLoginItemSettings({
       openAtLogin: true,
       args: ['--hidden']
@@ -358,6 +433,7 @@ app.whenReady().then(async () => {
     onStateChange: () => rebuildTrayMenu(),
     onNotify: showDesktopNotification,
     onBeforeInstall: async () => {
+      isQuitting = true;
       await stopEmbeddedServer();
     },
     getActiveJobCount: () => {
@@ -370,6 +446,7 @@ app.whenReady().then(async () => {
 
   createTray();
   await startEmbeddedServer();
+  appendLog('INFO', `Host Desktop v${app.getVersion()} siap (${getLocalUrl()})`);
   hostUpdater.startAutoCheck();
 });
 
@@ -377,7 +454,15 @@ app.on('window-all-closed', e => {
   e.preventDefault();
 });
 
-app.on('before-quit', async () => {
+app.on('before-quit', event => {
   hostUpdater?.stopAutoCheck();
-  await stopEmbeddedServer();
+  if (isQuitting) return;
+  event.preventDefault();
+  isQuitting = true;
+  Promise.race([
+    stopEmbeddedServer(),
+    new Promise(resolve => setTimeout(resolve, 4000))
+  ]).finally(() => {
+    app.quit();
+  });
 });

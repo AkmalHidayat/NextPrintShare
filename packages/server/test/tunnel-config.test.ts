@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { buildApp } from '../src/app.js';
 import { FastifyInstance } from 'fastify';
-import { closeDatabase, initDatabase } from '../src/db/index.js';
+import { closeDatabase, initDatabase, resolveServerVersion } from '../src/db/index.js';
 import { MockPrinterService } from '../src/hal/printers/mock.js';
 import { MockScannerService } from '../src/hal/scanners/mock.js';
 import { BridgeReporter } from '../src/tunnel/bridge-reporter.js';
@@ -183,7 +183,7 @@ describe('Wave 1 & 2: Tunnel Config Persistence & Online Guest Policy', () => {
           hostId: 'toko-1',
           hostName: 'PC Kasir',
           tunnelUrl: 'https://demo-unit.trycloudflare.com',
-          version: '2.0.0'
+          version: resolveServerVersion()
         }
       });
 

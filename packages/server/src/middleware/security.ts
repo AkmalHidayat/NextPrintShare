@@ -69,8 +69,34 @@ export function isPublicTunnelRequest(req: FastifyRequest): boolean {
     return true;
   }
 
-  const fwdHost = String(headers['x-forwarded-host'] || '').toLowerCase();
-  if (fwdHost && (fwdHost.includes('.trycloudflare.com') || fwdHost.includes('.ts.net'))) {
+  const checkPublicHost = (rawHost: string): boolean => {
+    const hostOnly = rawHost.toLowerCase().trim().split(':')[0];
+    if (!hostOnly) return false;
+    if (hostOnly.endsWith('.trycloudflare.com') || hostOnly.endsWith('.ts.net') || hostOnly.endsWith('.wasmer.app')) {
+      return true;
+    }
+    try {
+      const settings = getHostSettings();
+      for (const configured of [settings.tunnel.customPublicUrl, settings.tunnel.bridgeUrl]) {
+        if (!configured) continue;
+        try {
+          const parsedHost = new URL(configured).hostname.toLowerCase();
+          if (parsedHost && !isPrivateIp(parsedHost) && parsedHost !== 'localhost' && hostOnly === parsedHost) {
+            return true;
+          }
+        } catch {}
+      }
+    } catch {}
+    return false;
+  };
+
+  const fwdHost = String(headers['x-forwarded-host'] || '');
+  if (fwdHost && checkPublicHost(fwdHost)) {
+    return true;
+  }
+
+  const reqHost = String(headers['host'] || '');
+  if (reqHost && checkPublicHost(reqHost)) {
     return true;
   }
 
@@ -83,6 +109,71 @@ export function isPublicTunnelRequest(req: FastifyRequest): boolean {
   }
 
   return false;
+}
+
+export function isAllowedCorsOrigin(origin: string | undefined): boolean {
+  if (!origin) return true;
+  try {
+    const parsed = new URL(origin);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || isPrivateIp(host)) {
+      return true;
+    }
+    if (host.endsWith('.trycloudflare.com') || host.endsWith('.ts.net') || host.endsWith('.wasmer.app')) {
+      return true;
+    }
+    try {
+      const settings = getHostSettings();
+      for (const configured of [settings.tunnel.customPublicUrl, settings.tunnel.bridgeUrl]) {
+        if (!configured) continue;
+        try {
+          if (new URL(configured).origin.toLowerCase() === parsed.origin.toLowerCase()) {
+            return true;
+          }
+        } catch {}
+      }
+    } catch {}
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+export function serializePrintJob(row: any): any {
+  if (!row || typeof row !== 'object') return row;
+  const { pin_code, file_path, ...rest } = row;
+  return {
+    ...rest,
+    hasPin: Boolean(pin_code),
+    hasFile: Boolean(file_path && fs.existsSync(file_path))
+  };
+}
+
+export function isValidPaperSize(val: unknown): val is string {
+  return typeof val === 'string' && /^[A-Za-z0-9._-]{1,32}$/.test(val.trim());
+}
+
+export function isValidPageRange(val: unknown): val is string {
+  if (val === undefined || val === null || val === '') return true;
+  return typeof val === 'string' && /^[0-9,\-\s]{1,64}$/.test(val.trim());
+}
+
+export function isValidBridgeHostId(val: unknown): val is string {
+  return typeof val === 'string' && /^[a-zA-Z0-9_-]{1,48}$/.test(val.trim());
+}
+
+export function toPowerShellEncodedCommand(script: string): string {
+  return Buffer.from(script, 'utf16le').toString('base64');
+}
+
+export function safeComparePin(expected: string, actual: string): boolean {
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(actual, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
 }
 
 export async function lanOnlyPreHandler(req: FastifyRequest, reply: FastifyReply) {

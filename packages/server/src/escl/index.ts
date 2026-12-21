@@ -6,7 +6,27 @@ import { lanOnlyPreHandler } from '../middleware/security.js';
 import { getDatabase } from '../db/index.js';
 import { eventBus } from '../services/events.js';
 
+interface EsclJobEntry {
+  filePath: string;
+  consumed: boolean;
+  createdAt: number;
+}
+
+function isInsideDir(filePath: string, dirPath: string): boolean {
+  const rel = path.relative(path.resolve(dirPath), path.resolve(filePath));
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 export function registerEsclRoutes(app: FastifyInstance, scannerService: IScannerService, scansDir: string) {
+  const esclJobs = new Map<string, EsclJobEntry>();
+
+  const pruneEsclJobs = () => {
+    while (esclJobs.size > 100) {
+      const oldestKey = esclJobs.keys().next().value;
+      if (oldestKey === undefined) break;
+      esclJobs.delete(oldestKey);
+    }
+  };
   app.get('/eSCL/ScannerCapabilities', { preHandler: [lanOnlyPreHandler] }, async (req, reply) => {
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <scan:ScannerCapabilities xmlns:scan="http://schemas.hp.com/imaging/escl/2011/05/03" xmlns:pwg="http://www.pwg.org/schemas/2010/12/sm">
@@ -77,9 +97,16 @@ export function registerEsclRoutes(app: FastifyInstance, scannerService: IScanne
       scansDir
     );
 
-    if (result.success && result.jobId) {
+    if (result.success && result.jobId && result.filePath && fs.existsSync(result.filePath)) {
+      esclJobs.set(result.jobId, {
+        filePath: path.resolve(result.filePath),
+        consumed: false,
+        createdAt: Date.now()
+      });
+      pruneEsclJobs();
+
       try {
-        if (targetScanner && result.filePath && fs.existsSync(result.filePath)) {
+        if (targetScanner) {
           const db = getDatabase();
           let dbScanner = db.prepare('SELECT id FROM scanners WHERE id = ? OR system_name = ?').get(targetScanner.id, targetScanner.systemName) as any;
           if (!dbScanner) {
@@ -106,7 +133,7 @@ export function registerEsclRoutes(app: FastifyInstance, scannerService: IScanne
                 id, user_id, scanner_id, resolution_dpi, color_mode, output_format, file_path, file_size, status, finished_at
               ) VALUES (?, ?, ?, 300, 'color', 'pdf', ?, ?, 'completed', CURRENT_TIMESTAMP)
             `).run(result.jobId, sysUser.id, dbScanner.id, result.filePath, stat.size);
-            eventBus.emitEvent('scan:created', { jobId: result.jobId, source: 'eSCL' });
+            eventBus.emitEvent('scan:created', { jobId: result.jobId, source: 'eSCL' }, sysUser.id);
           }
         }
       } catch {
@@ -123,13 +150,18 @@ export function registerEsclRoutes(app: FastifyInstance, scannerService: IScanne
 
   app.get('/eSCL/ScanJobs/:jobId/NextDocument', { preHandler: [lanOnlyPreHandler] }, async (req: any, reply) => {
     const { jobId } = req.params;
-    const files = fs.readdirSync(scansDir).filter(f => f.includes(jobId));
-    if (files.length === 0) {
+    const entry = esclJobs.get(String(jobId || ''));
+    if (!entry || entry.consumed) {
       return reply.status(404).send('Dokumen eSCL tidak ditemukan');
     }
 
-    const filePath = path.join(scansDir, files[0]);
+    if (!isInsideDir(entry.filePath, scansDir) || !fs.existsSync(entry.filePath)) {
+      esclJobs.delete(String(jobId || ''));
+      return reply.status(404).send('Dokumen eSCL tidak ditemukan');
+    }
+
+    entry.consumed = true;
     reply.header('Content-Type', 'application/pdf');
-    return reply.send(fs.createReadStream(filePath));
+    return reply.send(fs.createReadStream(entry.filePath));
   });
 }

@@ -76,7 +76,10 @@ if (syncWasmer) {
   const wasmerPath = path.join(repoRoot, 'packages/bridge-wasmer/wasmer.toml');
   if (fs.existsSync(wasmerPath)) {
     const toml = fs.readFileSync(wasmerPath, 'utf8');
-    const updated = toml.replace(/version\s*=\s*"[^"]+"/, `version = "${nextVersion}"`);
+    const updated = toml.replace(
+      /(\[package\][\s\S]*?^\s*version\s*=\s*")[^"]+(")/m,
+      `$1${nextVersion}$2`
+    );
     if (!dryRun) {
       fs.writeFileSync(wasmerPath, updated, 'utf8');
     }

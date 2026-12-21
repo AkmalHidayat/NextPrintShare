@@ -1,7 +1,10 @@
 import { FastifyInstance } from 'fastify';
+import crypto from 'node:crypto';
+import bcrypt from 'bcryptjs';
 import { v4 as uuidv4 } from 'uuid';
 import { TunnelConfig } from '@nextprintshare/common';
 import { getDatabase, getHostSettings, saveHostSettings } from '../db/index.js';
+import { isValidBridgeHostId } from '../middleware/security.js';
 import { TunnelManager } from '../tunnel/index.js';
 import { BridgeReporter } from '../tunnel/bridge-reporter.js';
 import { logAudit } from '../services/audit.js';
@@ -13,15 +16,23 @@ export function registerTunnelRoutes(app: FastifyInstance) {
       return reply.status(403).send({ success: false, message: 'Hanya admin yang dapat membuat kode pairing perangkat baru.' });
     }
 
-    const pinCode = Math.floor(100000 + Math.random() * 900000).toString();
+    const db = getDatabase();
+    let pinCode = '';
     const qrToken = uuidv4();
     const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
 
-    const db = getDatabase();
-    db.prepare(`
-      INSERT INTO pairing_codes (code, token, expires_at, created_by)
-      VALUES (?, ?, ?, ?)
-    `).run(pinCode, qrToken, expiresAt, req.user.id);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      pinCode = crypto.randomInt(100000, 1000000).toString();
+      try {
+        db.prepare(`
+          INSERT INTO pairing_codes (code, token, expires_at, created_by)
+          VALUES (?, ?, ?, ?)
+        `).run(pinCode, qrToken, expiresAt, req.user.id);
+        break;
+      } catch (err) {
+        if (attempt === 4) throw err;
+      }
+    }
 
     logAudit({ userId: req.user.id, action: 'pairing.create', details: { pinCode }, ipAddress: req.ip });
 
@@ -68,31 +79,51 @@ export function registerTunnelRoutes(app: FastifyInstance) {
         return reply.status(401).send({ success: false, message: 'Kode pairing telah kadaluarsa.' });
       }
 
-      db.prepare('UPDATE pairing_codes SET is_used = 1, paired_device_name = ? WHERE code = ?').run(
-        deviceName || 'Klien Baru',
-        record.code
-      );
+      const claimRes = db
+        .prepare('UPDATE pairing_codes SET is_used = 1, paired_device_name = ? WHERE code = ? AND is_used = 0')
+        .run(deviceName || 'Klien Baru', record.code);
+      if (!claimRes || (typeof claimRes.changes === 'number' && claimRes.changes === 0)) {
+        return reply.status(401).send({ success: false, message: 'Kode pairing sudah digunakan.' });
+      }
 
-      const creator = db.prepare('SELECT * FROM users WHERE id = ?').get(record.created_by) as any;
-      const issuedRole = 'user';
-      const pairedUserId = `paired-${record.code}`;
+      // Bind to an active non-admin user; never fall back to admin creator (prevents privilege escalation)
+      let effectiveUser = db
+        .prepare("SELECT * FROM users WHERE username = 'user' AND role != 'admin' AND is_active = 1")
+        .get() as any;
 
-      // Ensure a user row & quota exist if pairing device prints/scans under this ID, or bind to creator/demo user
-      const targetUser = db.prepare('SELECT * FROM users WHERE username = ?').get('user') as any;
-      const effectiveUser = targetUser || creator;
+      if (!effectiveUser) {
+        effectiveUser = db
+          .prepare("SELECT * FROM users WHERE username = 'paired_client' AND role != 'admin' AND is_active = 1")
+          .get() as any;
+      }
+
+      if (!effectiveUser) {
+        const pairedId = 'user-paired-default';
+        const randomHash = await bcrypt.hash(crypto.randomBytes(24).toString('hex'), 10);
+        db.prepare(`
+          INSERT OR IGNORE INTO users (id, username, password_hash, display_name, role, is_active, can_scan)
+          VALUES (?, 'paired_client', ?, 'Perangkat Terhubung', 'user', 1, 1)
+        `).run(pairedId, randomHash);
+        db.prepare(`
+          INSERT OR IGNORE INTO quotas (id, user_id, period_type, max_pages, used_pages)
+          VALUES (?, ?, 'monthly', 100, 0)
+        `).run(`quota-${pairedId}`, pairedId);
+        effectiveUser = db.prepare('SELECT * FROM users WHERE id = ?').get(pairedId) as any;
+      }
 
       const token = app.jwt.sign(
         {
-          id: effectiveUser?.id || pairedUserId,
-          username: effectiveUser?.username || `client-${record.code}`,
-          displayName: deviceName || effectiveUser?.display_name || 'Perangkat Klien',
-          role: effectiveUser?.role === 'admin' ? 'user' : effectiveUser?.role || issuedRole
+          id: effectiveUser.id,
+          username: effectiveUser.username,
+          displayName: deviceName || effectiveUser.display_name || 'Perangkat Klien',
+          role: effectiveUser.role,
+          tv: effectiveUser.token_version || 0
         },
         { expiresIn: '30d' }
       );
 
       logAudit({
-        userId: effectiveUser?.id,
+        userId: effectiveUser.id,
         action: 'pairing.verify.success',
         details: { pinCode: record.code, deviceName: deviceName || 'Klien Baru' },
         ipAddress: req.ip
@@ -102,10 +133,10 @@ export function registerTunnelRoutes(app: FastifyInstance) {
         success: true,
         token,
         user: {
-          id: effectiveUser?.id || pairedUserId,
-          username: effectiveUser?.username || `client-${record.code}`,
-          displayName: deviceName || effectiveUser?.display_name || 'Perangkat Klien',
-          role: effectiveUser?.role === 'admin' ? 'user' : effectiveUser?.role || issuedRole
+          id: effectiveUser.id,
+          username: effectiveUser.username,
+          displayName: deviceName || effectiveUser.display_name || 'Perangkat Klien',
+          role: effectiveUser.role
         },
         message: 'Perangkat berhasil terhubung!'
       };
@@ -136,6 +167,23 @@ export function registerTunnelRoutes(app: FastifyInstance) {
 
     const body = (req.body as any) || {};
     const current = getHostSettings().tunnel;
+
+    if (typeof body.bridgeHostId === 'string' && body.bridgeHostId.trim() !== '' && !isValidBridgeHostId(body.bridgeHostId)) {
+      return reply.status(400).send({
+        success: false,
+        message: 'Bridge Host ID hanya boleh berisi huruf, angka, tanda hubung (-), atau garis bawah (_) maksimal 48 karakter.'
+      });
+    }
+
+    if (typeof body.bridgeUrl === 'string' && body.bridgeUrl.trim() !== '') {
+      const normalized = BridgeReporter.normalizeBridgeUrl(body.bridgeUrl);
+      if (!normalized) {
+        return reply.status(400).send({
+          success: false,
+          message: 'URL Wasmer Bridge tidak valid (wajib HTTPS untuk host publik).'
+        });
+      }
+    }
 
     const nextTunnel: TunnelConfig = {
       provider: ['none', 'cloudflare_quick', 'cloudflare_named', 'tailscale'].includes(body.provider)

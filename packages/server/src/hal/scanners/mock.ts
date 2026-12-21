@@ -46,6 +46,38 @@ export class MockScannerService implements IScannerService {
     const fileName = `scan_${timestamp}.${format}`;
     const filePath = path.join(outputDir, fileName);
 
+    if (format === 'png') {
+      // Valid 1x1 white PNG
+      const minimalPng = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC',
+        'base64'
+      );
+      await fs.promises.writeFile(filePath, minimalPng);
+      return {
+        success: true,
+        jobId: `scan-${timestamp}`,
+        filePath,
+        format,
+        message: 'Pemindaian dokumen simulasi berhasil diselesaikan.'
+      };
+    }
+
+    if (format === 'jpg') {
+      // Valid 1x1 white baseline JPEG (parseable by pdf-lib embedJpg)
+      const minimalJpg = Buffer.from(
+        '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==',
+        'base64'
+      );
+      await fs.promises.writeFile(filePath, minimalJpg);
+      return {
+        success: true,
+        jobId: `scan-${timestamp}`,
+        filePath,
+        format,
+        message: 'Pemindaian dokumen simulasi berhasil diselesaikan.'
+      };
+    }
+
     // Generate a valid PDF document with simulated scanned content
     const pdfDoc = await PDFDocument.create();
     const timesRoman = await pdfDoc.embedFont(StandardFonts.Helvetica);

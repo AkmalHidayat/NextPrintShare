@@ -57,6 +57,39 @@ function inspectJwtToken(token) {
   }
 }
 
+const DEFAULT_BRIDGE_URL = 'https://nextprintshare-bridge.wasmer.app';
+const MAX_LOG_BYTES = 2 * 1024 * 1024;
+
+function getLogPath() {
+  return path.join(app.getPath('userData'), 'client-desktop.log');
+}
+
+function appendLog(level, message) {
+  try {
+    const logPath = getLogPath();
+    fs.mkdirSync(path.dirname(logPath), { recursive: true });
+    if (fs.existsSync(logPath)) {
+      const stat = fs.statSync(logPath);
+      if (stat.size >= MAX_LOG_BYTES) {
+        const rotated = `${logPath}.1`;
+        try {
+          if (fs.existsSync(rotated)) fs.unlinkSync(rotated);
+          fs.renameSync(logPath, rotated);
+        } catch {}
+      }
+    }
+    fs.appendFileSync(logPath, `${new Date().toISOString()} [${level}] ${message}\n`, 'utf8');
+  } catch {}
+}
+
+process.on('uncaughtException', (err) => {
+  appendLog('ERROR', `uncaughtException: ${err?.stack || err}`);
+});
+
+process.on('unhandledRejection', (reason) => {
+  appendLog('ERROR', `unhandledRejection: ${reason?.stack || reason}`);
+});
+
 function getPrefsPath() {
   return path.join(app.getPath('userData'), 'client-prefs.json');
 }
@@ -64,9 +97,9 @@ function getPrefsPath() {
 function loadClientPrefs() {
   try {
     const raw = fs.readFileSync(getPrefsPath(), 'utf8');
-    return { autoStartInitialized: false, autoUpdate: true, ...JSON.parse(raw) };
+    return { autoStartInitialized: false, autoUpdate: true, bridgeUrl: DEFAULT_BRIDGE_URL, ...JSON.parse(raw) };
   } catch {
-    return { autoStartInitialized: false, autoUpdate: true };
+    return { autoStartInitialized: false, autoUpdate: true, bridgeUrl: DEFAULT_BRIDGE_URL };
   }
 }
 
@@ -175,8 +208,8 @@ async function resolveBridgeIfNeeded(rawInput) {
       signal: AbortSignal.timeout(12000),
     });
     const data = await safeJson(res);
-    if (res.ok && !data.__nonJson && data.bridge === true) {
-      if (data.online && data.tunnelUrl) {
+    if (!data.__nonJson && data.bridge === true) {
+      if (res.ok && data.online && data.tunnelUrl) {
         return {
           isBridge: true,
           offline: false,
@@ -190,9 +223,11 @@ async function resolveBridgeIfNeeded(rawInput) {
         offline: true,
         bridgeUrl: info.permanentUrl,
         hostName: data.hostName || info.origin,
-        message: data.hostName
-          ? `PC Host "${data.hostName}" sedang offline di Wasmer Bridge.`
-          : 'Belum ada PC Host online di Wasmer Bridge ini.',
+        message:
+          data.message ||
+          (data.hostName
+            ? `PC Host "${data.hostName}" sedang offline di Wasmer Bridge.`
+            : 'Belum ada PC Host online di Wasmer Bridge ini.'),
       };
     }
   } catch {
@@ -210,13 +245,16 @@ async function fetchHostApiWithBridgeRetry(stored, fallbackUrl, requestFn) {
   let apiUrl = stored?.resolvedUrl || normalizeServerUrl(fallbackUrl);
   if (stored?.bridgeUrl && !stored?.resolvedUrl) {
     const firstResolve = await resolveBridgeIfNeeded(stored.bridgeUrl);
+    if (!firstResolve.isBridge) {
+      throw new Error('Gagal menghubungi Wasmer Bridge untuk menemukan PC Host.');
+    }
     if (firstResolve.offline) {
       const offlineErr = new Error(firstResolve.message);
       offlineErr.isBridgeOffline = true;
       throw offlineErr;
     }
     apiUrl = firstResolve.apiUrl;
-    upsertHost({ url: stored.url, bridgeUrl: stored.bridgeUrl, resolvedUrl: apiUrl });
+    upsertHost({ url: stored.url, bridgeUrl: stored.bridgeUrl, resolvedUrl: apiUrl }, { setActive: false });
   }
 
   let response;
@@ -225,13 +263,16 @@ async function fetchHostApiWithBridgeRetry(stored, fallbackUrl, requestFn) {
   } catch (err) {
     if (!stored?.bridgeUrl) throw err;
     const refreshed = await resolveBridgeIfNeeded(stored.bridgeUrl);
+    if (!refreshed.isBridge) {
+      throw new Error('Gagal menghubungi Wasmer Bridge untuk memperbarui rute PC Host.');
+    }
     if (refreshed.offline) {
       const offlineErr = new Error(refreshed.message);
       offlineErr.isBridgeOffline = true;
       throw offlineErr;
     }
     apiUrl = refreshed.apiUrl;
-    upsertHost({ url: stored.url, bridgeUrl: stored.bridgeUrl, resolvedUrl: apiUrl });
+    upsertHost({ url: stored.url, bridgeUrl: stored.bridgeUrl, resolvedUrl: apiUrl }, { setActive: false });
     response = await requestFn(apiUrl);
   }
 
@@ -241,6 +282,9 @@ async function fetchHostApiWithBridgeRetry(stored, fallbackUrl, requestFn) {
 
   if (stored?.bridgeUrl && (retryStatuses.has(response.status) || isNonJson404)) {
     const refreshed = await resolveBridgeIfNeeded(stored.bridgeUrl);
+    if (!refreshed.isBridge) {
+      throw new Error('Gagal menghubungi Wasmer Bridge untuk memperbarui rute PC Host.');
+    }
     if (refreshed.offline) {
       const offlineErr = new Error(refreshed.message);
       offlineErr.isBridgeOffline = true;
@@ -251,7 +295,7 @@ async function fetchHostApiWithBridgeRetry(stored, fallbackUrl, requestFn) {
         await new Promise((r) => setTimeout(r, 1200));
       } else {
         apiUrl = refreshed.apiUrl;
-        upsertHost({ url: stored.url, bridgeUrl: stored.bridgeUrl, resolvedUrl: apiUrl });
+        upsertHost({ url: stored.url, bridgeUrl: stored.bridgeUrl, resolvedUrl: apiUrl }, { setActive: false });
       }
       response = await requestFn(apiUrl);
     }
@@ -260,23 +304,43 @@ async function fetchHostApiWithBridgeRetry(stored, fallbackUrl, requestFn) {
   return { response, apiUrl };
 }
 
-function upsertHost(entry) {
+function upsertHost(entry, { setActive = true } = {}) {
   const store = readStore();
-  const url = entry.bridgeUrl ? String(entry.bridgeUrl) : normalizeServerUrl(entry.url);
+  const rawUrl = String(entry.url || '').trim();
+  const rawBridge = entry.bridgeUrl ? String(entry.bridgeUrl).trim() : '';
+
+  let existingIdx = -1;
+  if (rawBridge) {
+    existingIdx = store.hosts.findIndex((h) => h.url === rawBridge || h.bridgeUrl === rawBridge);
+  }
+  if (existingIdx < 0 && rawUrl) {
+    existingIdx = store.hosts.findIndex((h) => h.url === rawUrl);
+  }
+  if (existingIdx < 0 && rawUrl && !rawUrl.includes('?host=')) {
+    const normalized = normalizeServerUrl(rawUrl);
+    existingIdx = store.hosts.findIndex((h) => h.url === normalized);
+  }
+
+  const prev = existingIdx >= 0 ? store.hosts[existingIdx] : {};
+  const effectiveBridgeUrl = entry.bridgeUrl !== undefined ? (entry.bridgeUrl || null) : (prev.bridgeUrl || null);
+  const url = effectiveBridgeUrl
+    ? String(effectiveBridgeUrl)
+    : rawUrl.includes('?host=')
+      ? rawUrl
+      : normalizeServerUrl(rawUrl);
   if (!url) return store;
 
   const parsed = new URL(url);
-  const existingIdx = store.hosts.findIndex((h) => h.url === url);
-  const prev = existingIdx >= 0 ? store.hosts[existingIdx] : {};
 
   const merged = {
     name: entry.name || prev.name || parsed.hostname,
     url,
-    bridgeUrl: entry.bridgeUrl !== undefined ? entry.bridgeUrl : prev.bridgeUrl || null,
+    bridgeUrl: effectiveBridgeUrl,
     resolvedUrl: entry.resolvedUrl !== undefined ? entry.resolvedUrl : prev.resolvedUrl || null,
     host: entry.host || prev.host || parsed.hostname,
     port: Number(entry.port || prev.port || (parsed.port || (parsed.protocol === 'https:' ? 443 : 80))),
     token: entry.token !== undefined ? entry.token : prev.token || null,
+    tokenExpired: entry.tokenExpired !== undefined ? Boolean(entry.tokenExpired) : Boolean(prev.tokenExpired),
     username: entry.username !== undefined ? entry.username : prev.username || null,
     defaultPrinterId: entry.defaultPrinterId !== undefined ? entry.defaultPrinterId : prev.defaultPrinterId || null,
     defaultPrinterName: entry.defaultPrinterName !== undefined ? entry.defaultPrinterName : prev.defaultPrinterName || null,
@@ -289,7 +353,9 @@ function upsertHost(entry) {
   } else {
     store.hosts.unshift(merged);
   }
-  store.activeUrl = url;
+  if (setActive || !store.activeUrl) {
+    store.activeUrl = url;
+  }
   writeStore(store);
   return { store, savedHost: merged };
 }
@@ -338,14 +404,22 @@ function startDiscovery() {
 }
 
 function showMainWindow(focusTab) {
-  if (!mainWindow) {
+  if (!mainWindow || mainWindow.isDestroyed()) {
     createWindow();
   }
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
   if (focusTab && !mainWindow.isDestroyed()) {
-    mainWindow.webContents.send('focus-tab', focusTab);
+    if (mainWindow.webContents.isLoading()) {
+      mainWindow.webContents.once('did-finish-load', () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('focus-tab', focusTab);
+        }
+      });
+    } else {
+      mainWindow.webContents.send('focus-tab', focusTab);
+    }
   }
 }
 
@@ -394,12 +468,22 @@ function rebuildTrayMenu() {
     {
       label: 'Jalankan Otomatis saat Windows Startup',
       type: 'checkbox',
-      checked: app.getLoginItemSettings().openAtLogin,
+      checked: app.getLoginItemSettings({ args: ['--hidden'] }).openAtLogin,
       click: (item) => {
         app.setLoginItemSettings({
           openAtLogin: item.checked,
           args: ['--hidden'],
         });
+      },
+    },
+    {
+      label: 'Buka Log',
+      click: () => {
+        const logPath = getLogPath();
+        if (!fs.existsSync(logPath)) {
+          appendLog('INFO', 'Log file dibuat.');
+        }
+        void shell.openPath(logPath);
       },
     },
     { type: 'separator' },
@@ -512,7 +596,8 @@ async function runWindowsElevatedPs1(psScriptContent) {
         scriptPath,
       ]);
     } else {
-      const elevateCmd = `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList @('-NoProfile','-NonInteractive','-ExecutionPolicy','Bypass','-File','${psSingleQuote(scriptPath)}'); exit $p.ExitCode`;
+      const escapedScript = psSingleQuote(scriptPath).replace(/"/g, '""');
+      const elevateCmd = `$p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "${escapedScript}"'; exit $p.ExitCode`;
       execRes = await runExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', elevateCmd]);
     }
 
@@ -608,12 +693,75 @@ async function refreshHostTokenIfNeeded(host, force = false) {
         store.hosts[idx].tokenExpired = false;
         writeStore(store);
       }
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('hosts-updated');
+      }
       return true;
     }
   } catch {
     // Ignore transient network errors during background refresh
   }
   return false;
+}
+
+async function clearVirtualPrinterQueue(rawName) {
+  const printerName = sanitizePrinterName(rawName);
+  if (process.platform === 'win32') {
+    const nonElevCmd = `$jobs = @(Get-PrintJob -PrinterName '${psSingleQuote(printerName)}' -ErrorAction SilentlyContinue); if ($jobs.Count -eq 0) { 'OK:0'; exit 0 }; $jobs | Remove-PrintJob -ErrorAction Stop; "OK:$($jobs.Count)"`;
+    const quick = await runExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', nonElevCmd]);
+    const quickOut = String(quick.stdout || '').trim();
+    if (!quick.error && quickOut.startsWith('OK:')) {
+      const count = Number(quickOut.slice(3)) || 0;
+      const msg =
+        count > 0
+          ? `${count} antrean cetak di '${printerName}' berhasil dibersihkan.`
+          : `Tidak ada antrean tersangkut di '${printerName}'.`;
+      recordRelayLog({ jobName: printerName, status: 'success', message: msg });
+      return { success: true, count, message: msg };
+    }
+
+    const psLines = [
+      `$ErrorActionPreference = 'Stop'`,
+      `$resultPath = '__RESULT_PATH__'`,
+      `$printerName = '${psSingleQuote(printerName)}'`,
+      `try {`,
+      `  $jobs = @(Get-PrintJob -PrinterName $printerName -ErrorAction SilentlyContinue)`,
+      `  if ($jobs.Count -eq 0) {`,
+      `    [System.IO.File]::WriteAllText($resultPath, 'OK:0', [System.Text.Encoding]::UTF8)`,
+      `    exit 0`,
+      `  }`,
+      `  $jobs | Remove-PrintJob -ErrorAction Stop`,
+      `  [System.IO.File]::WriteAllText($resultPath, ("OK:" + $jobs.Count), [System.Text.Encoding]::UTF8)`,
+      `  exit 0`,
+      `} catch {`,
+      `  [System.IO.File]::WriteAllText($resultPath, ('ERR:' + $_.Exception.Message), [System.Text.Encoding]::UTF8)`,
+      `  exit 1`,
+      `}`,
+    ];
+    const elevated = await runWindowsElevatedPs1(psLines.join('\r\n'));
+    if (elevated.ok) {
+      const count = Number(elevated.resultText.slice(3)) || 0;
+      const msg =
+        count > 0
+          ? `${count} antrean cetak di '${printerName}' berhasil dibersihkan.`
+          : `Tidak ada antrean tersangkut di '${printerName}'.`;
+      recordRelayLog({ jobName: printerName, status: 'success', message: msg });
+      return { success: true, count, message: msg };
+    }
+    if (elevated.canceled) {
+      return { success: false, message: 'Pembersihan antrean dibatalkan pada dialog izin Administrator (UAC).' };
+    }
+    const detail = elevated.resultText.startsWith('ERR:') ? elevated.resultText.slice(4) : elevated.errText;
+    return { success: false, message: detail || 'Gagal membersihkan antrean printer virtual.' };
+  }
+
+  const res = await runExecFile('cancel', ['-a', printerName]);
+  if (res.error) {
+    return { success: false, message: res.stderr || res.error.message };
+  }
+  const msg = `Antrean printer '${printerName}' berhasil dibersihkan.`;
+  recordRelayLog({ jobName: printerName, status: 'success', message: msg });
+  return { success: true, message: msg };
 }
 
 function setupIpc() {
@@ -630,6 +778,13 @@ function setupIpc() {
   }));
 
   ipcMain.handle('get-relay-logs', () => relayLogs);
+
+  ipcMain.handle('get-bridge-url', () => loadClientPrefs().bridgeUrl || DEFAULT_BRIDGE_URL);
+  ipcMain.handle('set-bridge-url', (_event, url) => {
+    const cleaned = String(url || '').trim() || DEFAULT_BRIDGE_URL;
+    saveClientPrefs({ bridgeUrl: cleaned });
+    return cleaned;
+  });
 
   ipcMain.handle('get-update-state', () => (clientUpdater ? clientUpdater.getState() : null));
   ipcMain.handle('check-for-updates', async () => (clientUpdater ? clientUpdater.checkForUpdates({ manual: true }) : null));
@@ -655,7 +810,7 @@ function setupIpc() {
       ]);
 
       const resolveData = await safeJson(resolveRes);
-      if (!resolveRes.ok || resolveData.__nonJson || resolveData.bridge !== true) {
+      if (resolveData.__nonJson || resolveData.bridge !== true) {
         return {
           success: false,
           message: resolveData.message || 'Endpoint tersebut bukan server NextPrintShare Wasmer Bridge.',
@@ -692,11 +847,16 @@ function setupIpc() {
 
   ipcMain.handle('set-default-printer', (_event, { url, printerId, printerName }) => {
     try {
-      const res = upsertHost({
-        url,
-        defaultPrinterId: printerId || null,
-        defaultPrinterName: printerName || null,
-      });
+      const stored = readStore().hosts.find((h) => h.url === url);
+      const res = upsertHost(
+        {
+          url,
+          bridgeUrl: stored?.bridgeUrl,
+          defaultPrinterId: printerId || null,
+          defaultPrinterName: printerName || null,
+        },
+        { setActive: false }
+      );
       return { success: true, host: res.savedHost };
     } catch (err) {
       return { success: false, message: err.message };
@@ -822,6 +982,11 @@ function setupIpc() {
         })
       );
       const data = await safeJson(response);
+      if (response.status === 401) {
+        const msg = 'Sesi login pada host ini telah berakhir (401). Silakan login ulang.';
+        markHostTokenExpired(url, msg);
+        return { success: false, unauthorized: true, message: msg };
+      }
       if (!response.ok || !data.success) {
         return { success: false, message: data.message || `HTTP ${response.status}` };
       }
@@ -831,21 +996,23 @@ function setupIpc() {
     }
   });
 
+  const fileDialogFilters = [
+    {
+      name: 'Dokumen Kerja & Gambar',
+      extensions: [
+        'pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif',
+        'docx', 'doc', 'rtf', 'odt', 'xlsx', 'xls', 'ods',
+        'pptx', 'ppt', 'odp', 'csv', 'tsv', 'txt', 'md', 'json', 'xml', 'log', 'html', 'htm'
+      ],
+    },
+    { name: 'Semua File', extensions: ['*'] },
+  ];
+
   ipcMain.handle('select-file', async () => {
     const res = await dialog.showOpenDialog(mainWindow, {
       title: 'Pilih Dokumen untuk Dicetak',
       properties: ['openFile'],
-      filters: [
-        {
-          name: 'Dokumen Kerja & Gambar',
-          extensions: [
-            'pdf', 'png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif',
-            'docx', 'doc', 'rtf', 'odt', 'xlsx', 'xls', 'ods',
-            'pptx', 'ppt', 'odp', 'csv', 'tsv', 'txt', 'md', 'json', 'xml', 'log', 'html', 'htm'
-          ],
-        },
-        { name: 'Semua File', extensions: ['*'] },
-      ],
+      filters: fileDialogFilters,
     });
     if (res.canceled || !res.filePaths?.[0]) return null;
     const filePath = res.filePaths[0];
@@ -855,6 +1022,23 @@ function setupIpc() {
       name: path.basename(filePath),
       size: stat.size,
     };
+  });
+
+  ipcMain.handle('select-files', async () => {
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: 'Pilih Dokumen untuk Dicetak',
+      properties: ['openFile', 'multiSelections'],
+      filters: fileDialogFilters,
+    });
+    if (res.canceled || !res.filePaths?.length) return [];
+    return res.filePaths.map((filePath) => {
+      const stat = fs.statSync(filePath);
+      return {
+        path: filePath,
+        name: path.basename(filePath),
+        size: stat.size,
+      };
+    });
   });
 
   ipcMain.handle('quick-print', async (_event, { url, token, printerId, filePath, options }) => {
@@ -876,6 +1060,11 @@ function setupIpc() {
       });
 
       const data = await safeJson(response);
+      if (response.status === 401) {
+        const msg = 'Sesi login pada host ini telah berakhir (401). Silakan login ulang.';
+        markHostTokenExpired(url, msg);
+        return { success: false, unauthorized: true, message: msg };
+      }
       if (!response.ok || !data.success) {
         return { success: false, message: data.message || `Gagal mencetak (${response.status}).` };
       }
@@ -915,7 +1104,7 @@ function setupIpc() {
         `$printerName = '${psSingleQuote(printerName)}'`,
         `$errors = @()`,
         `try {`,
-        `  $drivers = @('Microsoft IPP Class Driver', 'Microsoft Print To PDF', 'Generic / Text Only')`,
+        `  $drivers = @('Microsoft IPP Class Driver')`,
         `  $chosenDriver = $null`,
         `  foreach ($d in $drivers) {`,
         `    if ((Get-PrinterDriver -Name $d -ErrorAction SilentlyContinue)) { $chosenDriver = $d; break }`,
@@ -953,7 +1142,7 @@ function setupIpc() {
         `      $errors += "PrintUI exit=$($rp.ExitCode)"`,
         `    } catch { $errors += "PrintUI: $($_.Exception.Message)" }`,
         `  } else {`,
-        `    $errors += 'Driver Microsoft IPP Class Driver atau Print To PDF tidak ditemukan.'`,
+        `    $errors += 'Driver Microsoft IPP Class Driver tidak ditemukan. Aktifkan fitur Windows "Internet Printing Client" melalui Optional Features.'`,
         `  }`,
         `  [System.IO.File]::WriteAllText($resultPath, ('ERR:' + ($errors -join ' | ')), [System.Text.Encoding]::UTF8)`,
         `  exit 1`,
@@ -1040,66 +1229,6 @@ function setupIpc() {
     return { success: true, message: `Printer virtual '${printerName}' telah dihapus.` };
   });
 
-async function clearVirtualPrinterQueue(rawName) {
-  const printerName = sanitizePrinterName(rawName);
-  if (process.platform === 'win32') {
-    const nonElevCmd = `$jobs = @(Get-PrintJob -PrinterName '${psSingleQuote(printerName)}' -ErrorAction SilentlyContinue); if ($jobs.Count -eq 0) { 'OK:0'; exit 0 }; $jobs | Remove-PrintJob -ErrorAction Stop; "OK:$($jobs.Count)"`;
-    const quick = await runExecFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', nonElevCmd]);
-    const quickOut = String(quick.stdout || '').trim();
-    if (!quick.error && quickOut.startsWith('OK:')) {
-      const count = Number(quickOut.slice(3)) || 0;
-      const msg =
-        count > 0
-          ? `${count} antrean cetak di '${printerName}' berhasil dibersihkan.`
-          : `Tidak ada antrean tersangkut di '${printerName}'.`;
-      recordRelayLog({ jobName: printerName, status: 'success', message: msg });
-      return { success: true, count, message: msg };
-    }
-
-    const psLines = [
-      `$ErrorActionPreference = 'Stop'`,
-      `$resultPath = '__RESULT_PATH__'`,
-      `$printerName = '${psSingleQuote(printerName)}'`,
-      `try {`,
-      `  $jobs = @(Get-PrintJob -PrinterName $printerName -ErrorAction SilentlyContinue)`,
-      `  if ($jobs.Count -eq 0) {`,
-      `    [System.IO.File]::WriteAllText($resultPath, 'OK:0', [System.Text.Encoding]::UTF8)`,
-      `    exit 0`,
-      `  }`,
-      `  $jobs | Remove-PrintJob -ErrorAction Stop`,
-      `  [System.IO.File]::WriteAllText($resultPath, ("OK:" + $jobs.Count), [System.Text.Encoding]::UTF8)`,
-      `  exit 0`,
-      `} catch {`,
-      `  [System.IO.File]::WriteAllText($resultPath, ('ERR:' + $_.Exception.Message), [System.Text.Encoding]::UTF8)`,
-      `  exit 1`,
-      `}`,
-    ];
-    const elevated = await runWindowsElevatedPs1(psLines.join('\r\n'));
-    if (elevated.ok) {
-      const count = Number(elevated.resultText.slice(3)) || 0;
-      const msg =
-        count > 0
-          ? `${count} antrean cetak di '${printerName}' berhasil dibersihkan.`
-          : `Tidak ada antrean tersangkut di '${printerName}'.`;
-      recordRelayLog({ jobName: printerName, status: 'success', message: msg });
-      return { success: true, count, message: msg };
-    }
-    if (elevated.canceled) {
-      return { success: false, message: 'Pembersihan antrean dibatalkan pada dialog izin Administrator (UAC).' };
-    }
-    const detail = elevated.resultText.startsWith('ERR:') ? elevated.resultText.slice(4) : elevated.errText;
-    return { success: false, message: detail || 'Gagal membersihkan antrean printer virtual.' };
-  }
-
-  const res = await runExecFile('cancel', ['-a', printerName]);
-  if (res.error) {
-    return { success: false, message: res.stderr || res.error.message };
-  }
-  const msg = `Antrean printer '${printerName}' berhasil dibersihkan.`;
-  recordRelayLog({ jobName: printerName, status: 'success', message: msg });
-  return { success: true, message: msg };
-}
-
   ipcMain.handle('clear-virtual-printer-queue', async (_event, { name } = {}) => {
     return clearVirtualPrinterQueue(name);
   });
@@ -1146,11 +1275,15 @@ async function resolveDefaultPrinterForHost(activeHost) {
   const enabled = (pData.printers || []).filter((p) => p.isEnabled !== false);
   const chosen = enabled.find((p) => p.isDefault) || enabled[0];
   if (!chosen) return { chosen: null };
-  upsertHost({
-    url: activeHost.url,
-    defaultPrinterId: chosen.id,
-    defaultPrinterName: chosen.displayName || chosen.name,
-  });
+  upsertHost(
+    {
+      url: activeHost.url,
+      bridgeUrl: activeHost.bridgeUrl,
+      defaultPrinterId: chosen.id,
+      defaultPrinterName: chosen.displayName || chosen.name,
+    },
+    { setActive: false }
+  );
   return { chosen };
 }
 
@@ -1275,7 +1408,7 @@ app.on('second-instance', () => {
 
 app.whenReady().then(async () => {
   const prefs = loadClientPrefs();
-  if (!prefs.autoStartInitialized && process.env.NEXTPRINTSHARE_NO_STARTUP !== '1') {
+  if (app.isPackaged && !prefs.autoStartInitialized && process.env.NEXTPRINTSHARE_NO_STARTUP !== '1') {
     app.setLoginItemSettings({
       openAtLogin: true,
       args: ['--hidden'],
@@ -1289,6 +1422,7 @@ app.whenReady().then(async () => {
       onDocument: handleRelayDocument,
     });
   } catch (err) {
+    appendLog('ERROR', `startIppRelay failed: ${err?.stack || err}`);
     console.warn('[Client Desktop] Gagal memulai local IPP relay:', err.message);
   }
   setupIpc();
@@ -1311,7 +1445,10 @@ app.whenReady().then(async () => {
       isQuitting = true;
       if (ippRelay) {
         try {
-          await ippRelay.stop();
+          await Promise.race([
+            ippRelay.stop(),
+            new Promise((resolve) => setTimeout(resolve, 3000)),
+          ]);
         } catch {}
       }
       if (activeBrowser && typeof activeBrowser.stop === 'function') {

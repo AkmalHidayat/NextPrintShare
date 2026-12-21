@@ -1,10 +1,26 @@
 import { FastifyInstance } from 'fastify';
 import bcrypt from 'bcryptjs';
+import fs from 'node:fs';
+import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import { ensureFreshQuota, getDatabase } from '../db/index.js';
 import { logAudit } from '../services/audit.js';
 
-export function registerUserRoutes(app: FastifyInstance) {
+function safeUnlinkInDirs(filePath: string | null | undefined, allowedDirs: string[]): void {
+  if (!filePath) return;
+  const resolved = path.resolve(filePath);
+  const allowed = allowedDirs.some(dir => {
+    const rel = path.relative(path.resolve(dir), resolved);
+    return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+  if (allowed && fs.existsSync(resolved)) {
+    try {
+      fs.unlinkSync(resolved);
+    } catch {}
+  }
+}
+
+export function registerUserRoutes(app: FastifyInstance, uploadDir?: string, scansDir?: string) {
   app.get('/api/v1/users', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
     if (req.user.role !== 'admin') {
       return reply.status(403).send({ success: false, message: 'Hanya admin yang boleh mengakses daftar pengguna' });
@@ -70,9 +86,11 @@ export function registerUserRoutes(app: FastifyInstance) {
     }
 
     const userId = `user-${Date.now()}-${uuidv4().slice(0, 6)}`;
-    const hash = bcrypt.hashSync(password, 10);
+    const hash = await bcrypt.hash(String(password), 10);
     const userRole = ['admin', 'user', 'guest'].includes(role) ? role : 'user';
     const allowScan = canScan === false ? 0 : 1;
+    const validPeriod = ['daily', 'monthly', 'unlimited'].includes(periodType) ? periodType : 'monthly';
+    const validMaxPages = typeof maxPages === 'number' && Number.isFinite(maxPages) ? Math.max(0, Math.floor(maxPages)) : 50;
 
     db.prepare(`
       INSERT INTO users (id, username, password_hash, display_name, role, is_active, can_scan)
@@ -82,7 +100,7 @@ export function registerUserRoutes(app: FastifyInstance) {
     db.prepare(`
       INSERT INTO quotas (id, user_id, period_type, max_pages, used_pages)
       VALUES (?, ?, ?, ?, ?)
-    `).run(`quota-${userId}`, userId, periodType || 'monthly', maxPages ?? 50, 0);
+    `).run(`quota-${userId}`, userId, validPeriod, validMaxPages, 0);
 
     if (printerPermissions && typeof printerPermissions === 'object') {
       const stmt = db.prepare(`
@@ -117,20 +135,26 @@ export function registerUserRoutes(app: FastifyInstance) {
     const nextRole = ['admin', 'user', 'guest'].includes(role) ? role : user.role;
     const nextActive = typeof isActive === 'boolean' ? (isActive ? 1 : 0) : user.is_active;
     const nextScan = typeof canScan === 'boolean' ? (canScan ? 1 : 0) : user.can_scan;
-    const nextHash = password && String(password).length >= 6 ? bcrypt.hashSync(password, 10) : user.password_hash;
+    const passwordChanged = Boolean(password && String(password).length >= 6);
+    const nextHash = passwordChanged ? await bcrypt.hash(String(password), 10) : user.password_hash;
+    const shouldRevokeTokens = nextActive === 0 || nextRole !== user.role || passwordChanged;
+    const nextTokenVersion = (user.token_version || 0) + (shouldRevokeTokens ? 1 : 0);
 
     db.prepare(`
       UPDATE users
-      SET display_name = ?, role = ?, is_active = ?, can_scan = ?, password_hash = ?, updated_at = CURRENT_TIMESTAMP
+      SET display_name = ?, role = ?, is_active = ?, can_scan = ?, password_hash = ?, token_version = ?, updated_at = CURRENT_TIMESTAMP
       WHERE id = ?
-    `).run(displayName || user.display_name, nextRole, nextActive, nextScan, nextHash, id);
+    `).run(displayName || user.display_name, nextRole, nextActive, nextScan, nextHash, nextTokenVersion, id);
 
     if (periodType || typeof maxPages === 'number') {
       const q = db.prepare('SELECT * FROM quotas WHERE user_id = ?').get(id) as any;
       if (q) {
+        const nextPeriod = ['daily', 'monthly', 'unlimited'].includes(periodType) ? periodType : q.period_type;
+        const nextMax =
+          typeof maxPages === 'number' && Number.isFinite(maxPages) ? Math.max(0, Math.floor(maxPages)) : q.max_pages;
         db.prepare('UPDATE quotas SET period_type = ?, max_pages = ? WHERE user_id = ?').run(
-          periodType || q.period_type,
-          typeof maxPages === 'number' ? maxPages : q.max_pages,
+          nextPeriod,
+          nextMax,
           id
         );
       }
@@ -164,6 +188,9 @@ export function registerUserRoutes(app: FastifyInstance) {
       }
     }
 
+    const printFiles = db.prepare('SELECT file_path FROM print_jobs WHERE user_id = ?').all(id) as Array<{ file_path?: string }>;
+    const scanFiles = db.prepare('SELECT file_path FROM scan_jobs WHERE user_id = ?').all(id) as Array<{ file_path?: string }>;
+
     db.exec('BEGIN TRANSACTION;');
     try {
       db.prepare('DELETE FROM print_jobs WHERE user_id = ?').run(id);
@@ -174,6 +201,13 @@ export function registerUserRoutes(app: FastifyInstance) {
     } catch (err) {
       db.exec('ROLLBACK;');
       throw err;
+    }
+
+    const allowedDirs = [uploadDir, scansDir].filter((d): d is string => Boolean(d));
+    if (allowedDirs.length > 0) {
+      for (const row of [...printFiles, ...scanFiles]) {
+        safeUnlinkInDirs(row.file_path, allowedDirs);
+      }
     }
 
     logAudit({ userId: req.user.id, action: 'user.delete', details: { targetUserId: id, username: target.username }, ipAddress: req.ip });

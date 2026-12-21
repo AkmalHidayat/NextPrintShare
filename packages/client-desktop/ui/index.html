@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>NextPrintShare Client v2.0</title>
+  <title>NextPrintShare Client</title>
   <style>
     :root {
       --bg: #F7F5F0;
@@ -666,7 +666,7 @@
           </div>
           <div>
             <h1>NextPrintShare</h1>
-            <p>Client <span id="appVersion">v2.1.0</span></p>
+            <p>Client <span id="appVersion">...</span></p>
           </div>
         </div>
 
@@ -944,7 +944,7 @@
       savedHosts: [],
       activeUrl: null,
       printers: [],
-      selectedFile: null,
+      selectedFiles: [],
       authMode: 'pin',
       relayInfo: { active: true, port: 54322, url: 'http://127.0.0.1:54322/ipp/print' },
       relayLogs: [],
@@ -1014,10 +1014,13 @@
           installVirtualBtn.disabled = false;
           $('virtualPrinterTargetGroup').style.display = 'none';
         } else if (parsed) {
-          ippPreview.textContent = hasValidToken
-            ? `${state.relayInfo.url} (Relay Online -> ${active.name || active.url})`
-            : 'Login dengan PIN/Akun dulu untuk mengaktifkan Relay Printer Virtual Online';
-          installVirtualBtn.disabled = !hasValidToken;
+          const relayReady = Boolean(state.relayInfo && state.relayInfo.active);
+          ippPreview.textContent = !relayReady
+            ? 'Relay IPP lokal tidak aktif. Tutup aplikasi lain yang memakai port 54322 lalu restart Client.'
+            : hasValidToken
+              ? `${state.relayInfo.url} (Relay Online -> ${active.name || active.url})`
+              : 'Login dengan PIN/Akun dulu untuk mengaktifkan Relay Printer Virtual Online';
+          installVirtualBtn.disabled = !hasValidToken || !relayReady;
           $('virtualPrinterTargetGroup').style.display = hasValidToken ? 'block' : 'none';
         }
       } else {
@@ -1035,7 +1038,7 @@
     function updateQuickPrintButton() {
       const active = getActiveHostObj();
       const printerId = $('printerSelect').value;
-      const canPrint = Boolean(active && active.token && !active.tokenExpired && state.selectedFile && printerId);
+      const canPrint = Boolean(active && active.token && !active.tokenExpired && state.selectedFiles.length > 0 && printerId);
       $('quickPrintBtn').disabled = !canPrint;
     }
 
@@ -1231,7 +1234,11 @@
       select.innerHTML = '<option value="">Memuat daftar printer...</option>';
       const res = await window.npsClient.fetchPrinters({ url: active.url, token: active.token });
       if (!res.success) {
-        select.innerHTML = `<option value="">Gagal memuat printer: ${res.message || 'Unauthorized'}</option>`;
+        select.innerHTML = '';
+        const errOpt = document.createElement('option');
+        errOpt.value = '';
+        errOpt.textContent = `Gagal memuat printer: ${res.message || 'Unauthorized'}`;
+        select.appendChild(errOpt);
         updateQuickPrintButton();
         return;
       }
@@ -1339,6 +1346,7 @@
         return;
       }
       if (!silent) {
+        void window.npsClient.setBridgeUrl(bridgeUrl).catch(() => {});
         $('checkBridgeBtn').disabled = true;
         $('bridgeHostList').innerHTML = '<div class="empty-state">Memeriksa Wasmer Bridge...</div>';
       }
@@ -1493,12 +1501,19 @@
       showAlert(res.message || 'Pembersihan antrean selesai.', res.success ? 'success' : 'error');
     });
 
-    function setSelectedFile(fileInfo) {
-      state.selectedFile = fileInfo;
-      if (fileInfo) {
-        $('selectedFileName').textContent = fileInfo.name;
-        const kb = Math.max(1, Math.round((fileInfo.size || 0) / 1024));
-        $('selectedFileSize').textContent = `${kb} KB - ${fileInfo.path}`;
+    function setSelectedFiles(fileList) {
+      const normalized = Array.isArray(fileList) ? fileList.filter((f) => f && f.path) : [];
+      state.selectedFiles = normalized;
+      if (normalized.length > 0) {
+        const totalBytes = normalized.reduce((sum, f) => sum + (f.size || 0), 0);
+        const totalKb = Math.max(1, Math.round(totalBytes / 1024));
+        if (normalized.length === 1) {
+          $('selectedFileName').textContent = normalized[0].name;
+          $('selectedFileSize').textContent = `${totalKb} KB - ${normalized[0].path}`;
+        } else {
+          $('selectedFileName').textContent = `${normalized.length} file dipilih: ${normalized.map((f) => f.name).join(', ')}`;
+          $('selectedFileSize').textContent = `Total ${totalKb} KB`;
+        }
         $('selectedFileBar').classList.add('visible');
       } else {
         $('selectedFileBar').classList.remove('visible');
@@ -1508,9 +1523,9 @@
 
     const dropzone = $('dropzone');
     dropzone.addEventListener('click', async () => {
-      const picked = await window.npsClient.selectFile();
-      if (picked && picked.path) {
-        setSelectedFile(picked);
+      const picked = await window.npsClient.selectFiles();
+      if (Array.isArray(picked) && picked.length > 0) {
+        setSelectedFiles(picked);
       }
     });
     dropzone.addEventListener('dragover', (e) => {
@@ -1523,25 +1538,29 @@
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
       dropzone.classList.remove('dragover');
-      const file = e.dataTransfer?.files?.[0];
-      let droppedPath = '';
-      if (file) {
+      const droppedFiles = Array.from(e.dataTransfer?.files || []);
+      const mapped = [];
+      for (const file of droppedFiles) {
+        let droppedPath = '';
         try {
           droppedPath = window.npsClient.getPathForFile(file) || file.path || '';
         } catch {
           droppedPath = file.path || '';
         }
+        if (droppedPath) {
+          mapped.push({
+            path: droppedPath,
+            name: file.name,
+            size: file.size || 0,
+          });
+        }
       }
-      if (file && droppedPath) {
-        setSelectedFile({
-          path: droppedPath,
-          name: file.name,
-          size: file.size || 0,
-        });
+      if (mapped.length > 0) {
+        setSelectedFiles(mapped);
       }
     });
 
-    $('clearFileBtn').addEventListener('click', () => setSelectedFile(null));
+    $('clearFileBtn').addEventListener('click', () => setSelectedFiles([]));
     $('printerSelect').addEventListener('change', updateQuickPrintButton);
     $('refreshPrintersBtn').addEventListener('click', loadPrinters);
 
@@ -1549,35 +1568,62 @@
       hideAlert();
       const active = getActiveHostObj();
       const printerId = $('printerSelect').value;
-      if (!active || !active.token || !state.selectedFile || !printerId) {
+      if (!active || !active.token || state.selectedFiles.length === 0 || !printerId) {
         showAlert('Pastikan host terhubung, printer dipilih, dan file tersedia.', 'error');
         return;
       }
 
+      const filesToPrint = [...state.selectedFiles];
+      const printOptions = {
+        copies: Number($('copiesInput').value) || 1,
+        colorMode: $('colorModeSelect').value,
+        paperSize: $('paperSizeSelect').value,
+        orientation: $('orientationSelect').value,
+        duplex: $('duplexSelect').value,
+      };
+
       $('quickPrintBtn').disabled = true;
-      $('quickPrintBtn').textContent = 'Mengirim dan mencetak...';
-      const res = await window.npsClient.quickPrint({
-        url: active.url,
-        token: active.token,
-        printerId,
-        filePath: state.selectedFile.path,
-        options: {
-          copies: Number($('copiesInput').value) || 1,
-          colorMode: $('colorModeSelect').value,
-          paperSize: $('paperSizeSelect').value,
-          orientation: $('orientationSelect').value,
-          duplex: $('duplexSelect').value,
-        },
-      });
+      let successCount = 0;
+      const failures = [];
+      for (let i = 0; i < filesToPrint.length; i++) {
+        const f = filesToPrint[i];
+        $('quickPrintBtn').textContent =
+          filesToPrint.length > 1
+            ? `Mengirim (${i + 1}/${filesToPrint.length}): ${f.name}...`
+            : 'Mengirim dan mencetak...';
+        const res = await window.npsClient.quickPrint({
+          url: active.url,
+          token: active.token,
+          printerId,
+          filePath: f.path,
+          options: printOptions,
+        });
+        if (res.success) {
+          successCount++;
+        } else {
+          failures.push(`${f.name}: ${res.message || 'Gagal mengirim tugas cetak.'}`);
+          if (res.unauthorized) break;
+        }
+      }
       $('quickPrintBtn').textContent = 'Kirim Dokumen & Cetak Sekarang';
       updateQuickPrintButton();
 
-      if (!res.success) {
-        showAlert(res.message || 'Gagal mengirim tugas cetak.', 'error');
+      if (failures.length > 0) {
+        showAlert(
+          successCount > 0
+            ? `${successCount} file terkirim, ${failures.length} gagal: ${failures[0]}`
+            : failures[0],
+          'error'
+        );
         return;
       }
-      showAlert(res.message || 'Dokumen berhasil dikirim ke antrean cetak host.', 'success');
-      setSelectedFile(null);
+      showAlert(
+        filesToPrint.length > 1
+          ? `${successCount} dokumen berhasil dikirim ke antrean cetak host.`
+          : 'Dokumen berhasil dikirim ke antrean cetak host.',
+        'success'
+      );
+      setSelectedFiles([]);
     });
 
     window.npsClient.onHostDiscovered((host) => {
@@ -1610,6 +1656,10 @@
       if (payload?.message) {
         showAlert(payload.message, 'error');
       }
+    });
+
+    window.npsClient.onHostsUpdated(() => {
+      void loadSavedHosts();
     });
 
     let updateBannerDismissed = false;
@@ -1682,7 +1732,12 @@
     $('installUpdateBtn').addEventListener('click', async () => {
       $('installUpdateBtn').disabled = true;
       $('installUpdateBtn').textContent = 'Memasang...';
-      await window.npsClient.installUpdateNow().catch(() => {});
+      const started = await window.npsClient.installUpdateNow().catch(() => false);
+      if (!started) {
+        $('installUpdateBtn').disabled = false;
+        $('installUpdateBtn').textContent = 'Pasang & Restart';
+        showAlert('Pembaruan belum siap dipasang. Silakan cek pembaruan ulang.', 'error');
+      }
     });
 
     $('dismissUpdateBtn').addEventListener('click', () => {
@@ -1708,11 +1763,19 @@
       if (initialUpdate) {
         renderUpdateState(initialUpdate);
       }
+      const savedBridgeUrl = await window.npsClient.getBridgeUrl().catch(() => null);
+      if (savedBridgeUrl) {
+        $('bridgeUrlInput').value = savedBridgeUrl;
+        state.bridgeOrigin = savedBridgeUrl;
+      }
       const relay = await window.npsClient.getRelayInfo().catch(() => null);
       if (relay && relay.url) {
         state.relayInfo = relay;
-        if (relay.port && relay.port !== 54322) {
-          const warnBox = $('relayPortWarning');
+        const warnBox = $('relayPortWarning');
+        if (!relay.active) {
+          warnBox.textContent = 'Peringatan: Layanan Relay IPP lokal gagal dijalankan. Printer Virtual Online tidak dapat digunakan hingga port 54322 tersedia dan aplikasi dimulai ulang.';
+          warnBox.classList.add('visible');
+        } else if (relay.port && relay.port !== 54322) {
           warnBox.textContent = `Peringatan: Relay IPP berjalan di port ${relay.port} (bukan 54322). Jika menggunakan Printer Virtual Online, pasang ulang printer virtual agar mengarah ke port terbaru.`;
           warnBox.classList.add('visible');
         }

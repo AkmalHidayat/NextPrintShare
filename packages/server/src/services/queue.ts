@@ -1,6 +1,7 @@
 import { AccessSchedule, PrintJobOptions, PrintJobPriority } from '@nextprintshare/common';
-import { ensureFreshQuota, getDatabase } from '../db/index.js';
+import { ensureFreshQuota, getDatabase, refundQuotaPages } from '../db/index.js';
 import { IPrinterService } from '../hal/printers/index.js';
+import { serializePrintJob } from '../middleware/security.js';
 import { logAudit } from './audit.js';
 import { eventBus } from './events.js';
 
@@ -51,14 +52,19 @@ export class PrintQueueWorker {
 
   constructor(private printerService: IPrinterService) {}
 
-  enqueueExecution(printerId: string, jobId: string, priority: PrintJobPriority = 'normal'): Promise<any> {
+  enqueueExecution(
+    printerId: string,
+    jobId: string,
+    priority: PrintJobPriority = 'normal',
+    quotaAlreadyReserved = false
+  ): Promise<any> {
     return new Promise((resolve, reject) => {
       const queue = this.printerQueues.get(printerId) || [];
       queue.push({
         jobId,
         priority: PRIORITY_WEIGHT[priority] || 2,
         createdAt: Date.now(),
-        run: () => this.executeJob(jobId),
+        run: () => this.executeJob(jobId, quotaAlreadyReserved),
         resolve,
         reject
       });
@@ -91,7 +97,10 @@ export class PrintQueueWorker {
     }
   }
 
-  async executeJob(jobId: string): Promise<{ success: boolean; message?: string; job: any }> {
+  async executeJob(
+    jobId: string,
+    quotaAlreadyReserved = false
+  ): Promise<{ success: boolean; message?: string; job: any }> {
     const db = getDatabase();
     const job = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId) as any;
 
@@ -99,8 +108,13 @@ export class PrintQueueWorker {
       return { success: false, message: 'Job tidak ditemukan.', job: null };
     }
 
+    const pagesToCharge = (job.copies || 1) * (job.pages_count || 1);
+
     if (job.status === 'cancelled') {
-      return { success: false, message: 'Job sudah dibatalkan.', job };
+      if (quotaAlreadyReserved) {
+        refundQuotaPages(job.user_id, pagesToCharge);
+      }
+      return { success: false, message: 'Job sudah dibatalkan.', job: serializePrintJob(job) };
     }
 
     db.prepare("UPDATE print_jobs SET status = 'processing' WHERE id = ?").run(jobId);
@@ -121,14 +135,15 @@ export class PrintQueueWorker {
     if (result.success) {
       db.prepare("UPDATE print_jobs SET status = 'completed', finished_at = CURRENT_TIMESTAMP WHERE id = ?").run(jobId);
 
-      // Deduct quota upon completion
-      const quota = ensureFreshQuota(job.user_id);
-      if (quota && quota.period_type !== 'unlimited') {
-        const pagesToDeduct = (job.copies || 1) * (job.pages_count || 1);
-        db.prepare('UPDATE quotas SET used_pages = used_pages + ? WHERE user_id = ?').run(pagesToDeduct, job.user_id);
+      // Deduct quota upon completion only if not already reserved at enqueue time
+      if (!quotaAlreadyReserved) {
+        const quota = ensureFreshQuota(job.user_id);
+        if (quota && quota.period_type !== 'unlimited') {
+          db.prepare('UPDATE quotas SET used_pages = used_pages + ? WHERE user_id = ?').run(pagesToCharge, job.user_id);
+        }
       }
 
-      const completed = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId);
+      const completed = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId));
       eventBus.emitEvent('job:updated', completed, job.user_id);
 
       return {
@@ -138,10 +153,14 @@ export class PrintQueueWorker {
       };
     }
 
+    if (quotaAlreadyReserved) {
+      refundQuotaPages(job.user_id, pagesToCharge);
+    }
+
     db.prepare("UPDATE print_jobs SET status = 'failed', error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?")
       .run(result.message || 'Gagal mencetak dokumen', jobId);
 
-    const failed = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId);
+    const failed = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId));
     eventBus.emitEvent('job:updated', failed, job.user_id);
     logAudit({
       userId: job.user_id,

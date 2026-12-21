@@ -10,9 +10,15 @@ export interface BridgeResolveResult {
   lastSeenAt?: string | null;
   staleSeconds?: number;
   error?: string;
+  message?: string;
 }
 
 let apiBaseUrl = '';
+let globalUnauthorizedHandler: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null): void {
+  globalUnauthorizedHandler = handler;
+}
 
 export function isBridgeMode(): boolean {
   return Boolean((window as any).__NPS_BRIDGE__?.enabled);
@@ -44,24 +50,52 @@ export function resolveApiUrl(path: string): string {
 
 export async function resolveBridgeHost(hostId?: string): Promise<BridgeResolveResult> {
   const targetHost = (hostId || getBridgeDefaultHostId()).trim() || 'default';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10000);
   try {
     const res = await fetch(`/api/bridge/resolve?host=${encodeURIComponent(targetHost)}`, {
-      cache: 'no-store'
+      cache: 'no-store',
+      signal: controller.signal
     });
-    const data = (await res.json()) as BridgeResolveResult;
-    if (res.ok && data.online && data.tunnelUrl) {
-      setApiBaseUrl(data.tunnelUrl);
-    } else {
-      setApiBaseUrl('');
+    const rawText = await res.text();
+    let data: BridgeResolveResult | null = null;
+    try {
+      data = rawText ? (JSON.parse(rawText) as BridgeResolveResult) : null;
+    } catch {
+      data = null;
     }
-    return data;
+
+    if (res.ok && data && data.online && data.tunnelUrl) {
+      setApiBaseUrl(data.tunnelUrl);
+      return data;
+    }
+
+    setApiBaseUrl('');
+    return {
+      ...(data || {}),
+      online: false,
+      hostId: data?.hostId || targetHost,
+      error:
+        data?.error ||
+        data?.message ||
+        (res.status === 503
+          ? 'Layanan Wasmer Bridge sedang sibuk atau sementara tidak tersedia (503).'
+          : !res.ok
+            ? `Bridge merespons status HTTP ${res.status}.`
+            : undefined)
+    };
   } catch (err: any) {
     setApiBaseUrl('');
+    const isTimeout = err?.name === 'AbortError';
     return {
       online: false,
       hostId: targetHost,
-      error: err?.message || 'Gagal menghubungi Wasmer Bridge.'
+      error: isTimeout
+        ? 'Waktu koneksi ke Wasmer Bridge habis (timeout).'
+        : err?.message || 'Gagal menghubungi Wasmer Bridge.'
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -88,11 +122,31 @@ export function setStoredToken(token: string): void {
   }
 }
 
+async function ensureBridgeTarget(url: string): Promise<void> {
+  if (!isBridgeMode()) return;
+  if (/^https?:\/\//i.test(url)) return;
+  if (!url.startsWith('/api/v1/')) return;
+  if (apiBaseUrl) return;
+  const resolved = await resolveBridgeHost();
+  if (!resolved.online || !resolved.tunnelUrl) {
+    throw new Error(resolved.error || 'PC Host sedang offline. Tidak dapat menghubungi server host.');
+  }
+}
+
+function handlePossibleUnauthorized(status: number, url: string, onUnauthorized?: () => void): void {
+  if (status === 401 && !url.includes('/auth/login') && !url.includes('/pairing/verify')) {
+    const cb = onUnauthorized || globalUnauthorizedHandler;
+    cb?.();
+  }
+}
+
 export async function apiFetch<T = any>(
   url: string,
   options: RequestInit = {},
   onUnauthorized?: () => void
 ): Promise<T> {
+  await ensureBridgeTarget(url);
+
   const token = getToken();
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>)
@@ -129,15 +183,20 @@ export async function apiFetch<T = any>(
     }
   }
 
-  if (res.status === 401 && onUnauthorized && !url.includes('/auth/login') && !url.includes('/pairing/verify')) {
-    onUnauthorized();
-  }
+  handlePossibleUnauthorized(res.status, url, onUnauthorized);
 
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     return (await res.json()) as T;
   }
-  return (await res.text()) as unknown as T;
+  const text = await res.text();
+  if (!res.ok) {
+    return {
+      success: false,
+      message: `Server merespons HTTP ${res.status}.`
+    } as unknown as T;
+  }
+  return text as unknown as T;
 }
 
 export interface RawFetchResult {
@@ -149,7 +208,13 @@ export interface RawFetchResult {
   json?: any;
 }
 
-export async function apiFetchRaw(url: string, options: RequestInit = {}): Promise<RawFetchResult> {
+export async function apiFetchRaw(
+  url: string,
+  options: RequestInit = {},
+  onUnauthorized?: () => void
+): Promise<RawFetchResult> {
+  await ensureBridgeTarget(url);
+
   const token = getToken();
   const headers: Record<string, string> = {
     ...(options.headers as Record<string, string>)
@@ -182,6 +247,8 @@ export async function apiFetchRaw(url: string, options: RequestInit = {}): Promi
     }
   }
 
+  handlePossibleUnauthorized(res.status, url, onUnauthorized);
+
   const contentType = res.headers.get('content-type') || '';
   if (contentType.includes('application/json')) {
     const json = await res.json().catch(() => null);
@@ -212,6 +279,8 @@ export function subscribeEvents(
   let closed = false;
   let es: EventSource | null = null;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelayMs = 5000;
+  let consecutiveErrors = 0;
 
   const eventTypes = [
     'connected',
@@ -225,33 +294,83 @@ export function subscribeEvents(
     'settings:updated'
   ];
 
+  const checkTokenStillValid = async (): Promise<boolean> => {
+    try {
+      const target = resolveApiUrl('/api/v1/auth/me');
+      if (isBridgeMode() && !apiBaseUrl) return true;
+      const res = await fetch(target, {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store'
+      });
+      if (res.status === 401) {
+        closed = true;
+        es?.close();
+        globalUnauthorizedHandler?.();
+        return false;
+      }
+    } catch {
+      // Network error; let reconnect proceed
+    }
+    return true;
+  };
+
+  const scheduleBridgeReconnect = () => {
+    if (closed || retryTimer) return;
+    const delay = retryDelayMs;
+    retryDelayMs = Math.min(30000, Math.round(retryDelayMs * 1.8));
+    retryTimer = setTimeout(async () => {
+      retryTimer = null;
+      if (closed) return;
+      const resolved = await resolveBridgeHost();
+      if (closed) return;
+      if (resolved.online && resolved.tunnelUrl) {
+        const valid = await checkTokenStillValid();
+        if (!closed && valid) {
+          connect();
+        }
+      } else {
+        scheduleBridgeReconnect();
+      }
+    }, delay);
+  };
+
   const connect = () => {
     if (closed) return;
+    if (isBridgeMode() && !apiBaseUrl) {
+      scheduleBridgeReconnect();
+      return;
+    }
+
     const current = new EventSource(resolveApiUrl(`/api/v1/events?token=${encodeURIComponent(token)}`));
     es = current;
 
     current.onopen = () => {
+      retryDelayMs = 5000;
+      consecutiveErrors = 0;
       onStatusChange?.(true);
     };
 
     current.onerror = () => {
       onStatusChange?.(false);
-      if (closed || !isBridgeMode()) return;
-      if (retryTimer) return;
-      current.close();
-      retryTimer = setTimeout(async () => {
-        retryTimer = null;
-        if (closed) return;
-        const resolved = await resolveBridgeHost();
-        if (!closed && resolved.online && resolved.tunnelUrl) {
-          connect();
-        }
-      }, 5000);
+      if (closed) return;
+      consecutiveErrors++;
+
+      if (isBridgeMode()) {
+        current.close();
+        scheduleBridgeReconnect();
+        return;
+      }
+
+      if (consecutiveErrors >= 2) {
+        void checkTokenStillValid();
+      }
     };
 
     for (const type of eventTypes) {
       current.addEventListener(type, (ev: MessageEvent) => {
         if (type === 'connected') {
+          retryDelayMs = 5000;
+          consecutiveErrors = 0;
           onStatusChange?.(true);
           return;
         }

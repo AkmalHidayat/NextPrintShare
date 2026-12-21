@@ -13,14 +13,14 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
   const { t } = useI18n();
   const { showToast } = useToast();
   const [mode, setMode] = useState<'password' | 'pin'>('password');
-  const [username, setUsername] = useState('admin');
-  const [password, setPassword] = useState('admin');
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
   const [pinCode, setPinCode] = useState('');
   const [deviceName, setDeviceName] = useState('Browser HP / Laptop');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Auto-handle QR URL pairing (?pairToken=...&pin=...)
+  // Auto-handle QR URL pairing (?pairToken=...&pin=...), preserving ?host=...
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     const pairToken = params.get('pairToken');
@@ -38,8 +38,13 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
       })
         .then(data => {
           if (data.success && data.token) {
-            window.history.replaceState({}, '', window.location.pathname);
             setStoredToken(data.token);
+            const cleaned = new URLSearchParams(window.location.search);
+            cleaned.delete('pairToken');
+            cleaned.delete('pin');
+            const nextQuery = cleaned.toString();
+            const nextUrl = nextQuery ? `${window.location.pathname}?${nextQuery}` : window.location.pathname;
+            window.history.replaceState({}, '', nextUrl);
             onSuccess(data.token, data.user);
             showToast('success', 'Perangkat berhasil dipasangkan via QR!');
           } else {
@@ -58,7 +63,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
     try {
       const data = await apiFetch('/api/v1/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ username, password })
+        body: JSON.stringify({ username: username.trim(), password })
       });
       if (data.success && data.token) {
         setStoredToken(data.token);
@@ -109,7 +114,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
     >
       <div className="card" style={{ maxWidth: 420, width: '100%', padding: '2rem' }}>
         <div style={{ textAlign: 'center', marginBottom: '1.5rem' }}>
-          <div className="brand-icon" style={{ margin: '0 auto 0.85rem', width: 54, height: 54 }}>
+          <div className="brand-icon" style={{ margin: '0 auto 0.85rem', width: 54, height: 54 }} aria-hidden="true">
             <Printer size={28} />
           </div>
           <h1 style={{ fontSize: '1.35rem', fontWeight: 800 }}>{t('loginTitle')}</h1>
@@ -123,7 +128,7 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             className={`tab-btn ${mode === 'password' ? 'active' : ''}`}
             style={{ justifyContent: 'center', fontSize: '0.82rem', padding: '0.5rem' }}
           >
-            <Lock size={14} /> {t('loginTabPass')}
+            <Lock size={14} aria-hidden="true" /> {t('loginTabPass')}
           </button>
           <button
             type="button"
@@ -131,12 +136,13 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             className={`tab-btn ${mode === 'pin' ? 'active' : ''}`}
             style={{ justifyContent: 'center', fontSize: '0.82rem', padding: '0.5rem' }}
           >
-            <Smartphone size={14} /> {t('loginTabPin')}
+            <Smartphone size={14} aria-hidden="true" /> {t('loginTabPin')}
           </button>
         </div>
 
         {error && (
           <div
+            role="alert"
             style={{
               background: 'var(--danger-soft)',
               color: 'var(--danger-text)',
@@ -161,7 +167,8 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
                 className="form-control"
                 value={username}
                 onChange={e => setUsername(e.target.value)}
-                placeholder="admin / user"
+                placeholder="Masukkan username"
+                autoComplete="username"
                 required
               />
             </div>
@@ -174,6 +181,8 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
                 className="form-control"
                 value={password}
                 onChange={e => setPassword(e.target.value)}
+                placeholder="Masukkan kata sandi"
+                autoComplete="current-password"
                 required
               />
             </div>
@@ -181,10 +190,6 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             <button type="submit" disabled={loading} className="btn btn-primary" style={{ width: '100%', minHeight: 44, marginTop: '0.5rem' }}>
               <UserIcon size={16} aria-hidden="true" /> {loading ? '...' : t('signIn')}
             </button>
-
-            <div style={{ marginTop: '1rem', fontSize: '0.76rem', color: 'var(--text-muted)', textAlign: 'center' }}>
-              Akun bawaan: <code>admin / admin</code> atau <code>user / user123</code>
-            </div>
           </form>
         ) : (
           <form onSubmit={handlePinPairing}>
@@ -205,8 +210,9 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
             </div>
 
             <div className="form-group">
-              <label className="form-label">{t('deviceNameLabel')}</label>
+              <label htmlFor="loginDeviceName" className="form-label">{t('deviceNameLabel')}</label>
               <input
+                id="loginDeviceName"
                 type="text"
                 className="form-control"
                 value={deviceName}
@@ -215,8 +221,8 @@ export function LoginPage({ onSuccess }: LoginPageProps) {
               />
             </div>
 
-            <button type="submit" disabled={loading || pinCode.length < 6} className="btn btn-primary" style={{ width: '100%', marginTop: '0.5rem' }}>
-              <KeyRound size={16} /> {loading ? '...' : t('connectDevice')}
+            <button type="submit" disabled={loading || pinCode.length < 6} className="btn btn-primary" style={{ width: '100%', minHeight: 44, marginTop: '0.5rem' }}>
+              <KeyRound size={16} aria-hidden="true" /> {loading ? '...' : t('connectDevice')}
             </button>
           </form>
         )}

@@ -1,11 +1,12 @@
 import { Printer, PrintJobOptions, HardwareStatus } from '@nextprintshare/common';
 import { IPrinterService, PrintResult } from './interface.js';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
 import * as ptpModule from 'pdf-to-printer';
+import { toPowerShellEncodedCommand } from '../../middleware/security.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 function getPtp(): any {
   const p = ptpModule as any;
@@ -158,9 +159,13 @@ export class WindowsPrinterService implements IPrinterService {
       if (ptp && typeof ptp.print === 'function') {
         await ptp.print(pdfPath, ptpOptions);
       } else {
-        // Fallback: PowerShell Start-Process PrintTo
-        const psPrint = `powershell -NoProfile -NonInteractive -Command "Start-Process -FilePath '${pdfPath.replace(/'/g, "''")}' -Verb PrintTo -ArgumentList '${printer.systemName.replace(/'/g, "''")}'"`;
-        await execAsync(psPrint, { windowsHide: true });
+        // Fallback: PowerShell Start-Process PrintTo via EncodedCommand (no cmd.exe shell)
+        const psScript = `Start-Process -FilePath '${pdfPath.replace(/'/g, "''")}' -Verb PrintTo -ArgumentList '${printer.systemName.replace(/'/g, "''")}'`;
+        await execFileAsync(
+          'powershell',
+          ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(psScript)],
+          { windowsHide: true, timeout: 30000 }
+        );
       }
 
       return {
@@ -179,8 +184,12 @@ export class WindowsPrinterService implements IPrinterService {
 
   private async getCimPrinters(): Promise<WindowsCimPrinter[]> {
     try {
-      const psCommand = `powershell -NoProfile -NonInteractive -Command "Get-CimInstance Win32_Printer | Select-Object Name, DriverName, PortName, PrinterStatus, Default, WorkOffline | ConvertTo-Json -Compress"`;
-      const { stdout } = await execAsync(psCommand, { windowsHide: true });
+      const psScript = 'Get-CimInstance Win32_Printer | Select-Object Name, DriverName, PortName, PrinterStatus, Default, WorkOffline | ConvertTo-Json -Compress';
+      const { stdout } = await execFileAsync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(psScript)],
+        { windowsHide: true, timeout: 15000 }
+      );
       if (!stdout || !stdout.trim()) return [];
 
       const parsed = JSON.parse(stdout.trim());

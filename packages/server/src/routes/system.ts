@@ -1,9 +1,7 @@
 import { FastifyInstance } from 'fastify';
-import fs from 'node:fs';
 import os from 'node:os';
-import path from 'node:path';
 import { UsageStats } from '@nextprintshare/common';
-import { getDatabase, getHostSettings, saveHostSettings } from '../db/index.js';
+import { getDatabase, getHostSettings, resolveServerVersion, saveHostSettings } from '../db/index.js';
 import { TunnelManager } from '../tunnel/index.js';
 import { detectConverterCapabilities } from '../services/converter.js';
 import { getAuditLogs, logAudit } from '../services/audit.js';
@@ -11,27 +9,14 @@ import { eventBus } from '../services/events.js';
 import type { HostUpdateState, HostUpdaterController } from '../bootstrap.js';
 
 const RELEASES_URL = 'https://github.com/AkmalHidayat/NextPrintShare/releases';
-
-function resolveServerVersion(): string {
-  const candidates = [
-    path.resolve(__dirname, '../../package.json'),
-    path.resolve(process.cwd(), 'packages/server/package.json'),
-    path.resolve(process.cwd(), 'package.json')
-  ];
-  for (const cand of candidates) {
-    try {
-      if (fs.existsSync(cand)) {
-        const pkg = JSON.parse(fs.readFileSync(cand, 'utf8'));
-        if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
-          return pkg.version.trim();
-        }
-      }
-    } catch {}
-  }
-  return process.env.npm_package_version || '2.1.0';
-}
-
 const APP_VERSION = resolveServerVersion();
+
+function toLocalIsoDate(date: Date): string {
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
 
 function getFallbackUpdateState(): HostUpdateState {
   return {
@@ -141,7 +126,19 @@ export function registerSystemRoutes(app: FastifyInstance) {
     });
 
     eventBus.emitEvent('settings:updated', { ok: true });
-    return { success: true, message: 'Pengaturan sistem host berhasil disimpan.', settings: updated };
+    const { namedToken, bridgeSecret, ...safeTunnel } = updated.tunnel;
+    return {
+      success: true,
+      message: 'Pengaturan sistem host berhasil disimpan.',
+      settings: {
+        ...updated,
+        tunnel: {
+          ...safeTunnel,
+          hasNamedToken: Boolean(namedToken && namedToken.length > 0),
+          hasBridgeSecret: Boolean(bridgeSecret && bridgeSecret.length > 0)
+        }
+      }
+    };
   });
 
   app.get('/api/v1/stats', { preHandler: [(app as any).authenticate] }, async (req: any) => {
@@ -168,7 +165,7 @@ export function registerSystemRoutes(app: FastifyInstance) {
         SELECT COUNT(*) as jobsToday,
                COALESCE(SUM(CASE WHEN status = 'completed' THEN pages_count * copies ELSE 0 END), 0) as pagesToday
         FROM print_jobs
-        WHERE date(created_at) = date('now') ${isAdmin ? '' : 'AND user_id = ?'}
+        WHERE date(created_at, 'localtime') = date('now', 'localtime') ${isAdmin ? '' : 'AND user_id = ?'}
       `)
       .get(...userParams) as { jobsToday: number; pagesToday: number };
 
@@ -202,21 +199,21 @@ export function registerSystemRoutes(app: FastifyInstance) {
 
     const printDaily = db
       .prepare(`
-        SELECT date(created_at) as d,
+        SELECT date(created_at, 'localtime') as d,
                COUNT(*) as prints,
                COALESCE(SUM(CASE WHEN status = 'completed' THEN pages_count * copies ELSE 0 END), 0) as pages
         FROM print_jobs
-        WHERE date(created_at) >= date('now', '-6 days') ${isAdmin ? '' : 'AND user_id = ?'}
-        GROUP BY date(created_at)
+        WHERE date(created_at, 'localtime') >= date('now', 'localtime', '-6 days') ${isAdmin ? '' : 'AND user_id = ?'}
+        GROUP BY date(created_at, 'localtime')
       `)
       .all(...userParams) as Array<{ d: string; prints: number; pages: number }>;
 
     const scanDaily = db
       .prepare(`
-        SELECT date(created_at) as d, COUNT(*) as scans
+        SELECT date(created_at, 'localtime') as d, COUNT(*) as scans
         FROM scan_jobs
-        WHERE date(created_at) >= date('now', '-6 days') ${isAdmin ? '' : 'AND user_id = ?'}
-        GROUP BY date(created_at)
+        WHERE date(created_at, 'localtime') >= date('now', 'localtime', '-6 days') ${isAdmin ? '' : 'AND user_id = ?'}
+        GROUP BY date(created_at, 'localtime')
       `)
       .all(...userParams) as Array<{ d: string; scans: number }>;
 
@@ -226,13 +223,13 @@ export function registerSystemRoutes(app: FastifyInstance) {
 
     for (let offset = 6; offset >= 0; offset--) {
       const dt = new Date(Date.now() - offset * 24 * 60 * 60 * 1000);
-      const isoDate = dt.toISOString().slice(0, 10);
-      const p = printDayMap.get(isoDate);
+      const localDate = toLocalIsoDate(dt);
+      const p = printDayMap.get(localDate);
       dailyLast7Days.push({
-        date: isoDate,
+        date: localDate,
         prints: p?.prints || 0,
         pages: p?.pages || 0,
-        scans: scanDayMap.get(isoDate) || 0
+        scans: scanDayMap.get(localDate) || 0
       });
     }
 
@@ -309,7 +306,7 @@ export function registerSystemRoutes(app: FastifyInstance) {
   });
 
   app.get('/api/v1/events', { preHandler: [(app as any).authenticateQueryOrHeader] }, async (req: any, reply) => {
-    eventBus.subscribe(reply, req.user);
+    eventBus.subscribe(reply, req.user, req);
     return reply;
   });
 

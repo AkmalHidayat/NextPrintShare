@@ -44,11 +44,14 @@ function createHostUpdater(options = {}) {
   };
 
   let isManualCheck = false;
+  let isChecking = false;
   let isInstalling = false;
   let autoCheckTimer = null;
   let startupTimer = null;
   let idleInstallTimer = null;
   let configured = false;
+  let lastProgressEmitAt = 0;
+  let lastEmittedProgress = -1;
 
   const emitState = () => {
     try {
@@ -64,11 +67,14 @@ function createHostUpdater(options = {}) {
   };
 
   async function installNow() {
-    if (isInstalling || !state.supported || !autoUpdater) return false;
+    if (isInstalling || !state.supported || !autoUpdater || state.status !== 'downloaded') return false;
     isInstalling = true;
     clearIdleInstallTimer();
     try {
-      await onBeforeInstall();
+      await Promise.race([
+        onBeforeInstall(),
+        new Promise(resolve => setTimeout(resolve, 4000))
+      ]);
     } catch {}
     setImmediate(() => {
       try {
@@ -115,8 +121,8 @@ function createHostUpdater(options = {}) {
     const prefs = loadPrefs();
     const feedUrl = normalizeFeedUrl(prefs.updateFeedUrl);
     autoUpdater.channel = 'host';
-    autoUpdater.autoDownload = true;
-    autoUpdater.autoInstallOnAppQuit = true;
+    autoUpdater.autoDownload = state.autoUpdate;
+    autoUpdater.autoInstallOnAppQuit = state.autoUpdate;
     autoUpdater.allowPrerelease = false;
     autoUpdater.setFeedURL({
       provider: 'generic',
@@ -134,18 +140,28 @@ function createHostUpdater(options = {}) {
       state.status = 'available';
       state.latestVersion = info?.version || null;
       state.progress = 0;
+      lastEmittedProgress = -1;
+      lastProgressEmitAt = 0;
       state.error = null;
       onNotify(
         'Pembaruan Host Tersedia',
-        `Versi baru v${info?.version || ''} ditemukan dan sedang diunduh di latar belakang.`
+        autoUpdater.autoDownload
+          ? `Versi baru v${info?.version || ''} ditemukan dan sedang diunduh di latar belakang.`
+          : `Versi baru v${info?.version || ''} tersedia di GitHub Releases.`
       );
       emitState();
     });
 
     autoUpdater.on('download-progress', progressObj => {
+      const pct = Math.max(0, Math.min(100, Math.round(progressObj?.percent || 0)));
+      const now = Date.now();
       state.status = 'downloading';
-      state.progress = Math.max(0, Math.min(100, Math.round(progressObj?.percent || 0)));
-      emitState();
+      state.progress = pct;
+      if (pct !== lastEmittedProgress && (pct === 100 || now - lastProgressEmitAt >= 750)) {
+        lastEmittedProgress = pct;
+        lastProgressEmitAt = now;
+        emitState();
+      }
     });
 
     autoUpdater.on('update-not-available', info => {
@@ -243,15 +259,23 @@ function createHostUpdater(options = {}) {
     }
 
     configureUpdater();
+    if (isChecking) {
+      return { ...state };
+    }
+    isChecking = true;
     isManualCheck = Boolean(manual);
+    autoUpdater.autoDownload = manual ? true : state.autoUpdate;
     try {
       await autoUpdater.checkForUpdates();
     } catch (err) {
-      if (manual) {
+      if (manual && state.status !== 'error') {
         state.status = 'error';
         state.error = err?.message || 'Gagal memeriksa pembaruan.';
         emitState();
       }
+    } finally {
+      isChecking = false;
+      autoUpdater.autoDownload = state.autoUpdate;
     }
     return { ...state };
   }
@@ -259,17 +283,24 @@ function createHostUpdater(options = {}) {
   function setAutoUpdate(enabled) {
     state.autoUpdate = Boolean(enabled);
     savePrefs({ autoUpdate: state.autoUpdate });
+    if (autoUpdater && configured) {
+      autoUpdater.autoDownload = state.autoUpdate;
+      autoUpdater.autoInstallOnAppQuit = state.autoUpdate;
+    }
     emitState();
-    if (state.autoUpdate && state.status === 'downloaded') {
-      scheduleSafeAutoInstall(15000);
-    } else if (!state.autoUpdate) {
-      clearIdleInstallTimer();
+    if (state.autoUpdate) {
+      startAutoCheck();
+      if (state.status === 'downloaded') {
+        scheduleSafeAutoInstall(15000);
+      }
+    } else {
+      stopAutoCheck();
     }
     return { ...state };
   }
 
   function startAutoCheck() {
-    if (!state.supported || process.env.NEXTPRINTSHARE_NO_AUTOUPDATE === '1') return;
+    if (!state.supported || !state.autoUpdate || process.env.NEXTPRINTSHARE_NO_AUTOUPDATE === '1') return;
     configureUpdater();
     if (startupTimer) clearTimeout(startupTimer);
     if (autoCheckTimer) clearInterval(autoCheckTimer);

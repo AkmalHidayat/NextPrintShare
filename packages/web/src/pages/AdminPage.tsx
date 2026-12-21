@@ -33,6 +33,7 @@ import {
 import { apiFetch, withTokenQuery } from '../services/api';
 import { useToast } from '../components/Toast';
 import { QrCodeBox } from '../components/QrCodeBox';
+import { parseSqliteUtc } from '../utils/date';
 
 interface AdminPageProps {
   printers: Printer[];
@@ -83,49 +84,74 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
   const [uPrinterPerms, setUPrinterPerms] = useState<Record<string, boolean>>({});
 
   const loadNetworkAndSystem = async () => {
-    const [sysRes, setRes, tunRes, updRes] = await Promise.all([
-      apiFetch('/api/v1/system/status'),
-      apiFetch('/api/v1/system/settings'),
-      apiFetch('/api/v1/tunnel/status'),
-      apiFetch('/api/v1/system/update')
-    ]);
-    if (sysRes.success) setSystemInfo(sysRes.system);
-    if (setRes.success) setSettings(setRes.settings);
-    if (updRes.success && updRes.update) setHostUpdate(updRes.update);
-    if (tunRes.success) {
-      onTunnelChanged(tunRes.tunnel);
-      if (tunRes.config) {
-        setProvider(tunRes.config.provider || 'cloudflare_quick');
-        setCustomUrlInput(tunRes.config.customPublicUrl || '');
-        setAutoStartTunnel(Boolean(tunRes.config.autoStart));
-        setAllowGuestOnline(Boolean(tunRes.config.allowGuestOnline));
-        setBridgeUrlInput(tunRes.config.bridgeUrl || '');
-        setBridgeHostIdInput(tunRes.config.bridgeHostId || 'default');
-        setBridgeHostNameInput(tunRes.config.bridgeHostName || '');
+    try {
+      const [sysRes, setRes, tunRes, updRes] = await Promise.all([
+        apiFetch('/api/v1/system/status'),
+        apiFetch('/api/v1/system/settings'),
+        apiFetch('/api/v1/tunnel/status'),
+        apiFetch('/api/v1/system/update')
+      ]);
+      if (sysRes.success) setSystemInfo(sysRes.system);
+      if (setRes.success) setSettings(setRes.settings);
+      if (updRes.success && updRes.update) setHostUpdate(updRes.update);
+      if (tunRes.success) {
+        onTunnelChanged(tunRes.tunnel);
+        if (tunRes.config) {
+          setProvider(tunRes.config.provider || 'cloudflare_quick');
+          setCustomUrlInput(tunRes.config.customPublicUrl || '');
+          setAutoStartTunnel(Boolean(tunRes.config.autoStart));
+          setAllowGuestOnline(Boolean(tunRes.config.allowGuestOnline));
+          setBridgeUrlInput(tunRes.config.bridgeUrl || '');
+          setBridgeHostIdInput(tunRes.config.bridgeHostId || 'default');
+          setBridgeHostNameInput(tunRes.config.bridgeHostName || '');
+        }
       }
+    } catch {
+      showToast('error', 'Gagal memuat status sistem host.');
     }
   };
 
   const loadDevices = async () => {
-    const data = await apiFetch('/api/v1/scanners');
-    if (data.success) setScanners(data.scanners || []);
+    try {
+      const data = await apiFetch('/api/v1/scanners');
+      if (data.success) setScanners(data.scanners || []);
+    } catch {
+      showToast('error', 'Gagal memuat daftar scanner.');
+    }
   };
 
   const loadUsers = async () => {
-    const data = await apiFetch('/api/v1/users');
-    if (data.success) setUsers(data.users || []);
+    try {
+      const data = await apiFetch('/api/v1/users');
+      if (data.success) setUsers(data.users || []);
+    } catch {
+      showToast('error', 'Gagal memuat daftar pengguna.');
+    }
   };
 
   const loadStatsAndAudit = async () => {
-    const [stRes, auRes, setRes] = await Promise.all([
-      apiFetch('/api/v1/stats'),
-      apiFetch(`/api/v1/audit-logs?search=${encodeURIComponent(auditSearch)}`),
-      apiFetch('/api/v1/system/settings')
-    ]);
-    if (stRes.success) setStats(stRes.stats);
-    if (auRes.success) setAuditLogs(auRes.logs || []);
-    if (setRes.success) setSettings(setRes.settings);
+    try {
+      const [stRes, auRes, setRes] = await Promise.all([
+        apiFetch('/api/v1/stats'),
+        apiFetch(`/api/v1/audit-logs?search=${encodeURIComponent(auditSearch)}`),
+        apiFetch('/api/v1/system/settings')
+      ]);
+      if (stRes.success) setStats(stRes.stats);
+      if (auRes.success) setAuditLogs(auRes.logs || []);
+      if (setRes.success) setSettings(setRes.settings);
+    } catch {
+      showToast('error', 'Gagal memuat statistik dan audit log.');
+    }
   };
+
+  useEffect(() => {
+    if (!userModalOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setUserModalOpen(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [userModalOpen]);
 
   useEffect(() => {
     if (subTab === 'network') loadNetworkAndSystem();
@@ -153,17 +179,21 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
     if (bridgeSecretInput.trim()) {
       payload.bridgeSecret = bridgeSecretInput.trim();
     }
-    const data = await apiFetch('/api/v1/tunnel/config', {
-      method: 'PUT',
-      body: JSON.stringify(payload)
-    });
-    if (data.success) {
-      showToast('success', data.message);
-      setNamedTokenInput('');
-      setBridgeSecretInput('');
-      loadNetworkAndSystem();
-    } else {
-      showToast('error', data.message || 'Gagal menyimpan konfigurasi tunnel.');
+    try {
+      const data = await apiFetch('/api/v1/tunnel/config', {
+        method: 'PUT',
+        body: JSON.stringify(payload)
+      });
+      if (data.success) {
+        showToast('success', data.message);
+        setNamedTokenInput('');
+        setBridgeSecretInput('');
+        void loadNetworkAndSystem();
+      } else {
+        showToast('error', data.message || 'Gagal menyimpan konfigurasi tunnel.');
+      }
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
     }
   };
 
@@ -217,30 +247,46 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
   };
 
   const handleTogglePrinter = async (id: string, current: boolean) => {
-    const data = await apiFetch(`/api/v1/printers/${id}/toggle`, {
-      method: 'PUT',
-      body: JSON.stringify({ isEnabled: !current })
-    });
-    if (data.success) {
-      showToast('success', data.message);
-      onRefreshPrinters();
+    try {
+      const data = await apiFetch(`/api/v1/printers/${id}/toggle`, {
+        method: 'PUT',
+        body: JSON.stringify({ isEnabled: !current })
+      });
+      if (data.success) {
+        showToast('success', data.message);
+        onRefreshPrinters();
+      } else {
+        showToast('error', data.message || 'Gagal mengubah status printer.');
+      }
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
     }
   };
 
   const handleTestPage = async (id: string) => {
-    const data = await apiFetch(`/api/v1/printers/${id}/test-page`, { method: 'POST' });
-    if (data.success) showToast('success', data.message);
-    else showToast('error', data.message || 'Gagal mencetak halaman uji.');
+    try {
+      const data = await apiFetch(`/api/v1/printers/${id}/test-page`, { method: 'POST' });
+      if (data.success) showToast('success', data.message);
+      else showToast('error', data.message || 'Gagal mencetak halaman uji.');
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
+    }
   };
 
   const handleToggleScanner = async (id: string, current: boolean) => {
-    const data = await apiFetch(`/api/v1/scanners/${id}/toggle`, {
-      method: 'PUT',
-      body: JSON.stringify({ isEnabled: !current })
-    });
-    if (data.success) {
-      showToast('success', data.message);
-      loadDevices();
+    try {
+      const data = await apiFetch(`/api/v1/scanners/${id}/toggle`, {
+        method: 'PUT',
+        body: JSON.stringify({ isEnabled: !current })
+      });
+      if (data.success) {
+        showToast('success', data.message);
+        void loadDevices();
+      } else {
+        showToast('error', data.message || 'Gagal mengubah status scanner.');
+      }
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
     }
   };
 
@@ -277,81 +323,104 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
 
   const handleSaveUser = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (editingUser) {
-      const upd = await apiFetch(`/api/v1/users/${editingUser.id}`, {
-        method: 'PUT',
-        body: JSON.stringify({
-          displayName: uDisplayName,
-          role: uRole,
-          canScan: uCanScan,
-          periodType: uPeriodType,
-          maxPages: Number(uMaxPages),
-          password: uPassword || undefined
-        })
-      });
-      if (!upd.success) {
-        showToast('error', upd.message || 'Gagal memperbarui pengguna.');
-        return;
+    try {
+      if (editingUser) {
+        const upd = await apiFetch(`/api/v1/users/${editingUser.id}`, {
+          method: 'PUT',
+          body: JSON.stringify({
+            displayName: uDisplayName,
+            role: uRole,
+            canScan: uCanScan,
+            periodType: uPeriodType,
+            maxPages: Number(uMaxPages),
+            password: uPassword || undefined
+          })
+        });
+        if (!upd.success) {
+          showToast('error', upd.message || 'Gagal memperbarui pengguna.');
+          return;
+        }
+        const permissionsArr = Object.entries(uPrinterPerms).map(([printerId, canPrint]) => ({ printerId, canPrint }));
+        const permRes = await apiFetch(`/api/v1/users/${editingUser.id}/permissions`, {
+          method: 'PUT',
+          body: JSON.stringify({ permissions: permissionsArr, canScan: uCanScan })
+        });
+        if (permRes && permRes.success === false) {
+          showToast('error', permRes.message || 'Data tersimpan, tetapi gagal memperbarui hak akses printer.');
+          return;
+        }
+        showToast('success', 'Data & hak akses pengguna diperbarui.');
+      } else {
+        const cr = await apiFetch('/api/v1/users', {
+          method: 'POST',
+          body: JSON.stringify({
+            username: uUsername,
+            displayName: uDisplayName,
+            password: uPassword,
+            role: uRole,
+            periodType: uPeriodType,
+            maxPages: Number(uMaxPages),
+            canScan: uCanScan,
+            printerPermissions: uPrinterPerms
+          })
+        });
+        if (!cr.success) {
+          showToast('error', cr.message || 'Gagal membuat pengguna.');
+          return;
+        }
+        showToast('success', cr.message);
       }
-      const permissionsArr = Object.entries(uPrinterPerms).map(([printerId, canPrint]) => ({ printerId, canPrint }));
-      await apiFetch(`/api/v1/users/${editingUser.id}/permissions`, {
-        method: 'PUT',
-        body: JSON.stringify({ permissions: permissionsArr, canScan: uCanScan })
-      });
-      showToast('success', 'Data & hak akses pengguna diperbarui.');
-    } else {
-      const cr = await apiFetch('/api/v1/users', {
-        method: 'POST',
-        body: JSON.stringify({
-          username: uUsername,
-          displayName: uDisplayName,
-          password: uPassword,
-          role: uRole,
-          periodType: uPeriodType,
-          maxPages: Number(uMaxPages),
-          canScan: uCanScan,
-          printerPermissions: uPrinterPerms
-        })
-      });
-      if (!cr.success) {
-        showToast('error', cr.message || 'Gagal membuat pengguna.');
-        return;
-      }
-      showToast('success', cr.message);
+      setUserModalOpen(false);
+      void loadUsers();
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
     }
-    setUserModalOpen(false);
-    loadUsers();
   };
 
   const handleResetQuota = async (id: string) => {
-    const data = await apiFetch(`/api/v1/users/${id}/reset-quota`, { method: 'POST' });
-    if (data.success) {
-      showToast('success', data.message);
-      loadUsers();
+    try {
+      const data = await apiFetch(`/api/v1/users/${id}/reset-quota`, { method: 'POST' });
+      if (data.success) {
+        showToast('success', data.message);
+        void loadUsers();
+      } else {
+        showToast('error', data.message || 'Gagal mereset kuota.');
+      }
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
     }
   };
 
-  const handleDeleteUser = async (id: string) => {
-    const data = await apiFetch(`/api/v1/users/${id}`, { method: 'DELETE' });
-    if (data.success) {
-      showToast('success', data.message);
-      loadUsers();
-    } else {
-      showToast('error', data.message || 'Gagal menghapus pengguna.');
+  const handleDeleteUser = async (id: string, username: string) => {
+    if (!window.confirm(`Hapus pengguna "@${username}" secara permanen?`)) return;
+    try {
+      const data = await apiFetch(`/api/v1/users/${id}`, { method: 'DELETE' });
+      if (data.success) {
+        showToast('success', data.message);
+        void loadUsers();
+      } else {
+        showToast('error', data.message || 'Gagal menghapus pengguna.');
+      }
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
     }
   };
 
   const handleSaveHostSettings = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!settings) return;
-    const data = await apiFetch('/api/v1/system/settings', {
-      method: 'PUT',
-      body: JSON.stringify(settings)
-    });
-    if (data.success) {
-      showToast('success', data.message);
-    } else {
-      showToast('error', data.message || 'Gagal menyimpan pengaturan.');
+    try {
+      const data = await apiFetch('/api/v1/system/settings', {
+        method: 'PUT',
+        body: JSON.stringify(settings)
+      });
+      if (data.success) {
+        showToast('success', data.message);
+      } else {
+        showToast('error', data.message || 'Gagal menyimpan pengaturan.');
+      }
+    } catch {
+      showToast('error', 'Gagal menghubungi server.');
     }
   };
 
@@ -363,17 +432,17 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.25rem' }}>
       {/* Sub-Tabs */}
       <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap' }}>
-        <button onClick={() => setSubTab('network')} className={`btn btn-sm ${subTab === 'network' ? 'btn-primary' : 'btn-outline'}`}>
-          <Globe size={14} /> Jaringan &amp; Akses Online
+        <button type="button" onClick={() => setSubTab('network')} className={`btn btn-sm ${subTab === 'network' ? 'btn-primary' : 'btn-outline'}`}>
+          <Globe size={14} aria-hidden="true" /> Jaringan &amp; Akses Online
         </button>
-        <button onClick={() => setSubTab('devices')} className={`btn btn-sm ${subTab === 'devices' ? 'btn-primary' : 'btn-outline'}`}>
-          <PrinterIcon size={14} /> Printer &amp; Scanner
+        <button type="button" onClick={() => setSubTab('devices')} className={`btn btn-sm ${subTab === 'devices' ? 'btn-primary' : 'btn-outline'}`}>
+          <PrinterIcon size={14} aria-hidden="true" /> Printer &amp; Scanner
         </button>
-        <button onClick={() => setSubTab('users')} className={`btn btn-sm ${subTab === 'users' ? 'btn-primary' : 'btn-outline'}`}>
-          <Users size={14} /> Pengguna &amp; Kuota
+        <button type="button" onClick={() => setSubTab('users')} className={`btn btn-sm ${subTab === 'users' ? 'btn-primary' : 'btn-outline'}`}>
+          <Users size={14} aria-hidden="true" /> Pengguna &amp; Kuota
         </button>
-        <button onClick={() => setSubTab('stats')} className={`btn btn-sm ${subTab === 'stats' ? 'btn-primary' : 'btn-outline'}`}>
-          <BarChart3 size={14} /> Statistik, Jadwal &amp; Audit
+        <button type="button" onClick={() => setSubTab('stats')} className={`btn btn-sm ${subTab === 'stats' ? 'btn-primary' : 'btn-outline'}`}>
+          <BarChart3 size={14} aria-hidden="true" /> Statistik, Jadwal &amp; Audit
         </button>
       </div>
 
@@ -417,8 +486,8 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
             </div>
 
             <div className="form-group">
-              <label className="form-label">Pilih Penyedia Tunnel Gratis</label>
-              <select className="form-control" value={provider} onChange={e => setProvider(e.target.value as TunnelProvider)}>
+              <label htmlFor="tunnelProviderSelect" className="form-label">Pilih Penyedia Tunnel Gratis</label>
+              <select id="tunnelProviderSelect" className="form-control" value={provider} onChange={e => setProvider(e.target.value as TunnelProvider)}>
                 <option value="cloudflare_quick">Cloudflare Quick Tunnel (Instan, Link Acak Gratis)</option>
                 <option value="cloudflare_named">Cloudflare Named Tunnel (Link Domain Permanen via Token)</option>
                 <option value="tailscale">Tailscale Funnel (Link Permanen .ts.net Tanpa Domain)</option>
@@ -432,10 +501,11 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                   2. Tempel Tunnel Token dan alamat domain permanen Anda di bawah ini.
                 </div>
                 <div className="form-group">
-                  <label className="form-label">
+                  <label htmlFor="cfNamedTokenInput" className="form-label">
                     Cloudflare Tunnel Token {settings?.tunnel.hasNamedToken ? '(Token tersimpan)' : ''}
                   </label>
                   <input
+                    id="cfNamedTokenInput"
                     type="password"
                     className="form-control"
                     placeholder={settings?.tunnel.hasNamedToken ? 'Kosongkan jika tidak ingin mengubah token' : 'Tempel token Cloudflare di sini...'}
@@ -444,8 +514,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                   />
                 </div>
                 <div className="form-group" style={{ marginBottom: 0 }}>
-                  <label className="form-label">URL Domain Permanen</label>
+                  <label htmlFor="cfCustomUrlInput" className="form-label">URL Domain Permanen</label>
                   <input
+                    id="cfCustomUrlInput"
                     type="url"
                     className="form-control"
                     placeholder="https://print.domain-anda.com"
@@ -460,7 +531,7 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
               <div className="card-subtle" style={{ marginBottom: '0.85rem', fontSize: '0.8rem', color: 'var(--text-secondary)' }}>
                 1. Pasang aplikasi Tailscale di PC Host dan login dengan akun gratis Tailscale.<br />
                 2. Aktifkan fitur Funnel di pengaturan DNS Tailscale Admin Console.<br />
-                3. Klik Simpan lalu Nyalakan — sistem akan menerbitkan link permanen <code>https://nama-pc.tailnet.ts.net</code>.
+                3. Klik Simpan lalu Nyalakan, sistem akan menerbitkan link permanen <code>https://nama-pc.tailnet.ts.net</code>.
               </div>
             )}
 
@@ -494,8 +565,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                 Otomatis mengirimkan link Cloudflare acak terbaru ke website Wasmer Anda agar pengguna cukup membuka 1 URL tetap.
               </p>
               <div className="form-group">
-                <label className="form-label">URL Wasmer Bridge</label>
+                <label htmlFor="bridgeUrlInput" className="form-label">URL Wasmer Bridge</label>
                 <input
+                  id="bridgeUrlInput"
                   type="url"
                   className="form-control"
                   placeholder="https://nextprintshare-anda.wasmer.app"
@@ -504,10 +576,11 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                 />
               </div>
               <div className="form-group">
-                <label className="form-label">
+                <label htmlFor="bridgeSecretInput" className="form-label">
                   Bridge Secret {settings?.tunnel.hasBridgeSecret ? '(Secret tersimpan)' : ''}
                 </label>
                 <input
+                  id="bridgeSecretInput"
                   type="password"
                   className="form-control"
                   placeholder={settings?.tunnel.hasBridgeSecret ? 'Kosongkan jika tidak ingin mengubah secret' : 'Samakan dengan BRIDGE_SECRET di Wasmer'}
@@ -517,8 +590,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
               </div>
               <div className="grid-2" style={{ gap: '0.6rem' }}>
                 <div className="form-group" style={{ marginBottom: 0 }}>
-                  <label className="form-label">Host ID</label>
+                  <label htmlFor="bridgeHostIdInput" className="form-label">Host ID</label>
                   <input
+                    id="bridgeHostIdInput"
                     type="text"
                     className="form-control"
                     placeholder="default"
@@ -527,8 +601,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                   />
                 </div>
                 <div className="form-group" style={{ marginBottom: 0 }}>
-                  <label className="form-label">Nama Tampilan Host</label>
+                  <label htmlFor="bridgeHostNameInput" className="form-label">Nama Tampilan Host</label>
                   <input
+                    id="bridgeHostNameInput"
                     type="text"
                     className="form-control"
                     placeholder="PC Kasir / Rumah"
@@ -601,11 +676,12 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{p.systemName}</div>
                   </div>
                   <div style={{ display: 'flex', gap: '0.5rem' }}>
-                    <button onClick={() => handleTestPage(p.id)} className="btn btn-outline btn-sm" disabled={!p.isEnabled}>
-                      <FileCheck size={14} /> Halaman Uji
+                    <button type="button" onClick={() => void handleTestPage(p.id)} className="btn btn-outline btn-sm" disabled={!p.isEnabled}>
+                      <FileCheck size={14} aria-hidden="true" /> Halaman Uji
                     </button>
                     <button
-                      onClick={() => handleTogglePrinter(p.id, p.isEnabled)}
+                      type="button"
+                      onClick={() => void handleTogglePrinter(p.id, p.isEnabled)}
                       className={`btn btn-sm ${p.isEnabled ? 'btn-danger' : 'btn-primary'}`}
                     >
                       {p.isEnabled ? 'Nonaktifkan' : 'Aktifkan'}
@@ -626,7 +702,8 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                     <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>{s.systemName}</div>
                   </div>
                   <button
-                    onClick={() => handleToggleScanner(s.id, s.isEnabled)}
+                    type="button"
+                    onClick={() => void handleToggleScanner(s.id, s.isEnabled)}
                     className={`btn btn-sm ${s.isEnabled ? 'btn-danger' : 'btn-primary'}`}
                   >
                     {s.isEnabled ? 'Nonaktifkan' : 'Aktifkan'}
@@ -689,13 +766,13 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
             </div>
 
             {hostUpdate?.status === 'downloading' && (
-              <div style={{ height: '6px', background: 'var(--surface-muted)', borderRadius: '999px', overflow: 'hidden', marginBottom: '0.75rem' }}>
+              <div style={{ height: '6px', background: 'var(--bg-subtle)', borderRadius: '999px', overflow: 'hidden', marginBottom: '0.75rem' }}>
                 <div style={{ width: `${hostUpdate.progress || 0}%`, height: '100%', background: 'var(--primary)', transition: 'width 0.2s ease' }} />
               </div>
             )}
 
             {hostUpdate?.error && (
-              <div style={{ fontSize: '0.8rem', color: 'var(--danger)', marginBottom: '0.75rem' }}>
+              <div style={{ fontSize: '0.8rem', color: 'var(--danger-text)', marginBottom: '0.75rem' }}>
                 {hostUpdate.error}
               </div>
             )}
@@ -708,15 +785,19 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                   checked={Boolean(hostUpdate?.autoUpdate)}
                   disabled={!hostUpdate?.supported}
                   onChange={async (e) => {
-                    const data = await apiFetch('/api/v1/system/update/settings', {
-                      method: 'PUT',
-                      body: JSON.stringify({ autoUpdate: e.target.checked })
-                    });
-                    if (data.success && data.update) {
-                      setHostUpdate(data.update);
-                      showToast('success', data.update.autoUpdate ? 'Auto-update Host diaktifkan.' : 'Auto-update Host dinonaktifkan.');
-                    } else {
-                      showToast('error', data.message || 'Gagal mengubah pengaturan auto-update.');
+                    try {
+                      const data = await apiFetch('/api/v1/system/update/settings', {
+                        method: 'PUT',
+                        body: JSON.stringify({ autoUpdate: e.target.checked })
+                      });
+                      if (data.success && data.update) {
+                        setHostUpdate(data.update);
+                        showToast('success', data.update.autoUpdate ? 'Auto-update Host diaktifkan.' : 'Auto-update Host dinonaktifkan.');
+                      } else {
+                        showToast('error', data.message || 'Gagal mengubah pengaturan auto-update.');
+                      }
+                    } catch {
+                      showToast('error', 'Gagal menghubungi server.');
                     }
                   }}
                 />
@@ -726,21 +807,26 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
               <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', alignItems: 'center' }}>
                 <button
                   type="button"
-                  className="btn btn-sm"
+                  className="btn btn-outline btn-sm"
                   disabled={checkingUpdate}
                   onClick={async () => {
                     setCheckingUpdate(true);
-                    const data = await apiFetch('/api/v1/system/update/check', { method: 'POST', body: JSON.stringify({}) });
-                    setCheckingUpdate(false);
-                    if (data.success && data.update) {
-                      setHostUpdate(data.update);
-                      showToast('info', data.message || 'Pemeriksaan pembaruan selesai.');
-                    } else {
-                      showToast('error', data.message || 'Gagal memeriksa pembaruan.');
+                    try {
+                      const data = await apiFetch('/api/v1/system/update/check', { method: 'POST', body: JSON.stringify({}) });
+                      if (data.success && data.update) {
+                        setHostUpdate(data.update);
+                        showToast('info', data.message || 'Pemeriksaan pembaruan selesai.');
+                      } else {
+                        showToast('error', data.message || 'Gagal memeriksa pembaruan.');
+                      }
+                    } catch {
+                      showToast('error', 'Gagal menghubungi server pembaruan.');
+                    } finally {
+                      setCheckingUpdate(false);
                     }
                   }}
                 >
-                  {checkingUpdate ? <Loader2 size={14} className="spin" /> : <RefreshCw size={14} />}
+                  {checkingUpdate ? <Loader2 size={14} className="animate-spin" aria-hidden="true" /> : <RefreshCw size={14} aria-hidden="true" />}
                   Cek Pembaruan
                 </button>
 
@@ -749,11 +835,15 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                     type="button"
                     className="btn btn-primary btn-sm"
                     onClick={async () => {
-                      const data = await apiFetch('/api/v1/system/update/install', { method: 'POST', body: JSON.stringify({}) });
-                      if (data.success) {
-                        showToast('success', data.message || 'Memasang pembaruan Host...');
-                      } else {
-                        showToast('error', data.message || 'Gagal memasang pembaruan.');
+                      try {
+                        const data = await apiFetch('/api/v1/system/update/install', { method: 'POST', body: JSON.stringify({}) });
+                        if (data.success) {
+                          showToast('success', data.message || 'Memasang pembaruan Host...');
+                        } else {
+                          showToast('error', data.message || 'Gagal memasang pembaruan.');
+                        }
+                      } catch {
+                        showToast('error', 'Gagal memasang pembaruan.');
                       }
                     }}
                   >
@@ -765,9 +855,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                   href={hostUpdate?.releaseUrl || 'https://github.com/AkmalHidayat/NextPrintShare/releases'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="btn btn-sm"
+                  className="btn btn-outline btn-sm"
                 >
-                  <ExternalLink size={14} /> Rilis GitHub
+                  <ExternalLink size={14} aria-hidden="true" /> Rilis GitHub
                 </a>
               </div>
             </div>
@@ -780,8 +870,8 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
         <div className="card">
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
             <h3 style={{ fontSize: '1.05rem', fontWeight: 700 }}>Manajemen Akun, Hak Akses &amp; Kuota</h3>
-            <button onClick={() => openUserModal()} className="btn btn-primary btn-sm">
-              <Plus size={14} /> Tambah Pengguna
+            <button type="button" onClick={() => openUserModal()} className="btn btn-primary btn-sm">
+              <Plus size={14} aria-hidden="true" /> Tambah Pengguna
             </button>
           </div>
 
@@ -824,15 +914,21 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                     </td>
                     <td>
                       <div style={{ display: 'flex', gap: '0.35rem', flexWrap: 'wrap' }}>
-                        <button onClick={() => openUserModal(u)} className="btn btn-outline btn-sm">
-                          <Edit3 size={13} /> Edit
+                        <button type="button" onClick={() => openUserModal(u)} className="btn btn-outline btn-sm">
+                          <Edit3 size={13} aria-hidden="true" /> Edit
                         </button>
-                        <button onClick={() => handleResetQuota(u.id)} className="btn btn-outline btn-sm">
-                          <RotateCcw size={13} /> Reset Kuota
+                        <button type="button" onClick={() => void handleResetQuota(u.id)} className="btn btn-outline btn-sm">
+                          <RotateCcw size={13} aria-hidden="true" /> Reset Kuota
                         </button>
                         {u.role !== 'admin' && (
-                          <button onClick={() => handleDeleteUser(u.id)} className="btn btn-danger btn-sm">
-                            <Trash2 size={13} />
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteUser(u.id, u.username)}
+                            className="btn btn-danger btn-sm"
+                            aria-label={`Hapus pengguna ${u.username}`}
+                            title={`Hapus pengguna ${u.username}`}
+                          >
+                            <Trash2 size={13} aria-hidden="true" />
                           </button>
                         )}
                       </div>
@@ -868,7 +964,7 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                 </div>
                 <div className="card-subtle">
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Total Dokumen Scan</div>
-                  <div style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--accent)' }}>{stats.totalScanJobs}</div>
+                  <div style={{ fontSize: '1.45rem', fontWeight: 800, color: 'var(--primary)' }}>{stats.totalScanJobs}</div>
                 </div>
                 <div className="card-subtle">
                   <div style={{ fontSize: '0.78rem', color: 'var(--text-muted)' }}>Lembar Hari Ini</div>
@@ -913,8 +1009,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
 
               <div className="grid-form-2">
                 <div className="form-group">
-                  <label className="form-label">Hapus File Cetak Setelah (Menit)</label>
+                  <label htmlFor="printRetentionInput" className="form-label">Hapus File Cetak Setelah (Menit)</label>
                   <input
+                    id="printRetentionInput"
                     type="number"
                     min={1}
                     max={10080}
@@ -924,8 +1021,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                   />
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Hapus File Scan Setelah (Menit)</label>
+                  <label htmlFor="scanRetentionInput" className="form-label">Hapus File Scan Setelah (Menit)</label>
                   <input
+                    id="scanRetentionInput"
                     type="number"
                     min={1}
                     max={10080}
@@ -960,8 +1058,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                 {settings.schedule.enabled && (
                   <div className="grid-form-2">
                     <div className="form-group">
-                      <label className="form-label">Jam Mulai</label>
+                      <label htmlFor="scheduleStartInput" className="form-label">Jam Mulai</label>
                       <input
+                        id="scheduleStartInput"
                         type="time"
                         className="form-control"
                         value={settings.schedule.startTime}
@@ -969,8 +1068,9 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                       />
                     </div>
                     <div className="form-group">
-                      <label className="form-label">Jam Selesai</label>
+                      <label htmlFor="scheduleEndInput" className="form-label">Jam Selesai</label>
                       <input
+                        id="scheduleEndInput"
                         type="time"
                         className="form-control"
                         value={settings.schedule.endTime}
@@ -994,13 +1094,17 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
               <div style={{ display: 'flex', gap: '0.4rem' }}>
                 <input
                   type="text"
+                  aria-label="Filter audit log"
                   className="form-control"
                   style={{ width: 200 }}
                   placeholder="Filter aksi/user..."
                   value={auditSearch}
                   onChange={e => setAuditSearch(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter') void loadStatsAndAudit();
+                  }}
                 />
-                <button type="button" onClick={loadStatsAndAudit} className="btn btn-outline btn-sm">
+                <button type="button" onClick={() => void loadStatsAndAudit()} className="btn btn-outline btn-sm">
                   Cari
                 </button>
               </div>
@@ -1019,7 +1123,7 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
                 <tbody>
                   {auditLogs.map(log => (
                     <tr key={log.id}>
-                      <td style={{ whiteSpace: 'nowrap' }}>{new Date(log.createdAt).toLocaleString('id-ID')}</td>
+                      <td style={{ whiteSpace: 'nowrap' }}>{parseSqliteUtc(log.createdAt).toLocaleString('id-ID')}</td>
                       <td>{log.username || 'system'}</td>
                       <td>
                         <span className="badge badge-neutral">{log.action}</span>
@@ -1040,29 +1144,36 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
       {/* User Add / Edit Modal */}
       {userModalOpen && (
         <div className="modal-overlay" onClick={() => setUserModalOpen(false)}>
-          <div className="card modal-card" onClick={e => e.stopPropagation()}>
-            <h3 style={{ fontSize: '1.08rem', fontWeight: 700, marginBottom: '1rem' }}>
+          <div
+            className="card modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="userModalTitle"
+            onClick={e => e.stopPropagation()}
+          >
+            <h3 id="userModalTitle" style={{ fontSize: '1.08rem', fontWeight: 700, marginBottom: '1rem' }}>
               {editingUser ? `Edit Pengguna: ${editingUser.username}` : 'Tambah Pengguna Baru'}
             </h3>
 
             <form onSubmit={handleSaveUser}>
               {!editingUser && (
                 <div className="form-group">
-                  <label className="form-label">Username</label>
-                  <input className="form-control" value={uUsername} onChange={e => setUUsername(e.target.value)} required />
+                  <label htmlFor="adminUserUsername" className="form-label">Username</label>
+                  <input id="adminUserUsername" className="form-control" value={uUsername} onChange={e => setUUsername(e.target.value)} required />
                 </div>
               )}
 
               <div className="form-group">
-                <label className="form-label">Nama Tampilan</label>
-                <input className="form-control" value={uDisplayName} onChange={e => setUDisplayName(e.target.value)} required />
+                <label htmlFor="adminUserDisplayName" className="form-label">Nama Tampilan</label>
+                <input id="adminUserDisplayName" className="form-control" value={uDisplayName} onChange={e => setUDisplayName(e.target.value)} required />
               </div>
 
               <div className="form-group">
-                <label className="form-label">
+                <label htmlFor="adminUserPassword" className="form-label">
                   Kata Sandi {editingUser ? '(Kosongkan jika tidak ingin mengubah)' : ''}
                 </label>
                 <input
+                  id="adminUserPassword"
                   type="password"
                   className="form-control"
                   value={uPassword}
@@ -1073,16 +1184,16 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
 
               <div className="grid-form-2">
                 <div className="form-group">
-                  <label className="form-label">Role</label>
-                  <select className="form-control" value={uRole} onChange={e => setURole(e.target.value as UserRole)}>
+                  <label htmlFor="adminUserRole" className="form-label">Role</label>
+                  <select id="adminUserRole" className="form-control" value={uRole} onChange={e => setURole(e.target.value as UserRole)}>
                     <option value="user">User</option>
                     <option value="guest">Guest (Tamu)</option>
                     <option value="admin">Admin</option>
                   </select>
                 </div>
                 <div className="form-group">
-                  <label className="form-label">Periode Kuota</label>
-                  <select className="form-control" value={uPeriodType} onChange={e => setUPeriodType(e.target.value as any)}>
+                  <label htmlFor="adminUserPeriod" className="form-label">Periode Kuota</label>
+                  <select id="adminUserPeriod" className="form-control" value={uPeriodType} onChange={e => setUPeriodType(e.target.value as 'daily' | 'monthly' | 'unlimited')}>
                     <option value="daily">Harian</option>
                     <option value="monthly">Bulanan</option>
                     <option value="unlimited">Tak Terbatas</option>
@@ -1092,8 +1203,8 @@ export function AdminPage({ printers, onRefreshPrinters, tunnel, onTunnelChanged
 
               {uPeriodType !== 'unlimited' && (
                 <div className="form-group">
-                  <label className="form-label">Maksimal Halaman</label>
-                  <input type="number" min={1} className="form-control" value={uMaxPages} onChange={e => setUMaxPages(Number(e.target.value) || 50)} />
+                  <label htmlFor="adminUserMaxPages" className="form-label">Maksimal Halaman</label>
+                  <input id="adminUserMaxPages" type="number" min={1} className="form-control" value={uMaxPages} onChange={e => setUMaxPages(Number(e.target.value) || 50)} />
                 </div>
               )}
 

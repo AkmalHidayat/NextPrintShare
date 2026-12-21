@@ -22,6 +22,21 @@ function copyDirRecursive(src, dest) {
 
 fs.rmSync(bundledDir, { recursive: true, force: true });
 
+const webIndexPath = path.resolve(hostDir, '../web/dist/index.html');
+if (!fs.existsSync(webIndexPath)) {
+  throw new Error(`Missing web build artifact: ${webIndexPath}. Run npm run build:all first.`);
+}
+
+const binName = process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared';
+const cloudflaredPath = path.resolve(hostDir, '../server/bin', binName);
+if (!fs.existsSync(cloudflaredPath) || fs.statSync(cloudflaredPath).size < 1024 * 1024) {
+  const msg = `Missing or invalid ${binName} at ${cloudflaredPath}.`;
+  if (process.env.CI) {
+    throw new Error(msg);
+  }
+  console.warn(`[host-desktop] WARNING: ${msg}`);
+}
+
 copyDirRecursive(
   path.resolve(hostDir, '../server/dist'),
   path.join(bundledDir, 'server', 'dist')

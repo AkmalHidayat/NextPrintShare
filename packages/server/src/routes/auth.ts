@@ -27,7 +27,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
         return reply.status(401).send({ success: false, message: 'Username atau password salah' });
       }
 
-      const valid = bcrypt.compareSync(password, user.password_hash);
+      const valid = await bcrypt.compare(String(password), user.password_hash);
       if (!valid) {
         logAudit({ userId: user.id, action: 'auth.login.failed', details: { username, reason: 'wrong_password' }, ipAddress: req.ip });
         return reply.status(401).send({ success: false, message: 'Username atau password salah' });
@@ -39,7 +39,8 @@ export function registerAuthRoutes(app: FastifyInstance) {
           id: user.id,
           username: user.username,
           displayName: user.display_name,
-          role: user.role
+          role: user.role,
+          tv: user.token_version || 0
         },
         { expiresIn }
       );
@@ -62,6 +63,8 @@ export function registerAuthRoutes(app: FastifyInstance) {
   );
 
   app.post('/api/v1/auth/logout', { preHandler: [(app as any).authenticate] }, async (req: any) => {
+    const db = getDatabase();
+    db.prepare('UPDATE users SET token_version = COALESCE(token_version, 0) + 1 WHERE id = ?').run(req.user.id);
     logAudit({ userId: req.user?.id, action: 'auth.logout', ipAddress: req.ip });
     return { success: true, message: 'Berhasil keluar dari sesi.' };
   });
@@ -69,7 +72,7 @@ export function registerAuthRoutes(app: FastifyInstance) {
   app.post('/api/v1/auth/refresh', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
     const db = getDatabase();
     const user = db
-      .prepare('SELECT id, username, display_name, role, is_active, can_scan, must_change_password FROM users WHERE id = ?')
+      .prepare('SELECT id, username, display_name, role, is_active, can_scan, must_change_password, token_version FROM users WHERE id = ?')
       .get(req.user.id) as any;
 
     if (!user || user.is_active === 0) {
@@ -81,7 +84,8 @@ export function registerAuthRoutes(app: FastifyInstance) {
         id: user.id,
         username: user.username,
         displayName: user.display_name,
-        role: user.role
+        role: user.role,
+        tv: user.token_version || 0
       },
       { expiresIn: '30d' }
     );
@@ -144,11 +148,11 @@ export function registerAuthRoutes(app: FastifyInstance) {
 
     const db = getDatabase();
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id) as any;
-    if (!user || !bcrypt.compareSync(currentPassword, user.password_hash)) {
+    if (!user || !(await bcrypt.compare(String(currentPassword), user.password_hash))) {
       return reply.status(401).send({ success: false, message: 'Kata sandi saat ini tidak cocok.' });
     }
 
-    const newHash = bcrypt.hashSync(newPassword, 10);
+    const newHash = await bcrypt.hash(String(newPassword), 10);
     db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, updated_at = CURRENT_TIMESTAMP WHERE id = ?').run(
       newHash,
       user.id

@@ -1,5 +1,6 @@
 import os from 'node:os';
 import { TunnelConfig } from '@nextprintshare/common';
+import { resolveServerVersion } from '../db/index.js';
 
 export interface BridgeReporterStatus {
   bridgeSynced: boolean;
@@ -17,11 +18,17 @@ let activeBridgeUrl: string | undefined;
 let activeBridgeSecret: string | undefined;
 let activeHostId = 'default';
 let heartbeatTimer: NodeJS.Timeout | null = null;
+let retryTimer: NodeJS.Timeout | null = null;
+let reportingGeneration = 0;
 
-function clearHeartbeat() {
+function clearTimers() {
   if (heartbeatTimer) {
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
+  }
+  if (retryTimer) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
   }
 }
 
@@ -31,10 +38,24 @@ export class BridgeReporter {
     if (!trimmed) return null;
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      const host = parsed.hostname.toLowerCase();
+      // Block cloud metadata / link-local / unspecified addresses
+      if (
+        host.startsWith('169.254.') ||
+        host === '0.0.0.0' ||
+        host === '[::]' ||
+        host.startsWith('[fe80:')
+      ) {
         return null;
       }
-      return parsed.origin;
+      const isLocal = host === 'localhost' || host === '127.0.0.1' || host === '[::1]';
+      if (parsed.protocol === 'https:') {
+        return parsed.origin;
+      }
+      if (parsed.protocol === 'http:' && isLocal) {
+        return parsed.origin;
+      }
+      return null;
     } catch {
       return null;
     }
@@ -73,7 +94,7 @@ export class BridgeReporter {
           hostId,
           hostName,
           tunnelUrl: tunnelUrl.trim(),
-          version: '2.0.0'
+          version: resolveServerVersion()
         }),
         signal: AbortSignal.timeout(10_000)
       });
@@ -120,14 +141,27 @@ export class BridgeReporter {
   }
 
   static startReporting(config: Partial<TunnelConfig>, tunnelUrl: string, onStatusChange?: () => void): void {
-    clearHeartbeat();
+    clearTimers();
+    const gen = ++reportingGeneration;
     const bridgeUrl = this.normalizeBridgeUrl(config.bridgeUrl);
     if (!bridgeUrl || !tunnelUrl) {
       state = { bridgeSynced: false };
       return;
     }
 
-    void this.syncOnce(config, tunnelUrl, onStatusChange);
+    const attemptStartupSync = async (attempt: number) => {
+      if (gen !== reportingGeneration) return;
+      const ok = await this.syncOnce(config, tunnelUrl, onStatusChange);
+      if (!ok && attempt < 2 && gen === reportingGeneration) {
+        const delayMs = 2000 * Math.pow(2, attempt);
+        retryTimer = setTimeout(() => {
+          void attemptStartupSync(attempt + 1);
+        }, delayMs);
+        retryTimer.unref?.();
+      }
+    };
+
+    void attemptStartupSync(0);
 
     heartbeatTimer = setInterval(() => {
       void this.syncOnce(config, tunnelUrl, onStatusChange);
@@ -136,7 +170,8 @@ export class BridgeReporter {
   }
 
   static async stopReporting(notifyOffline: boolean = true, onStatusChange?: () => void): Promise<void> {
-    clearHeartbeat();
+    reportingGeneration++;
+    clearTimers();
     const prevBridgeUrl = activeBridgeUrl;
     const prevSecret = activeBridgeSecret;
     const prevHostId = activeHostId;

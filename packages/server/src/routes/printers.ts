@@ -6,11 +6,14 @@ import os from 'node:os';
 import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { PrintJobOptions } from '@nextprintshare/common';
 import { IPrinterService } from '../hal/printers/index.js';
-import { ensureFreshQuota, getDatabase, getHostSettings } from '../db/index.js';
+import { ensureFreshQuota, getDatabase, getHostSettings, refundQuotaPages, reserveQuotaPages } from '../db/index.js';
 import {
   ALLOWED_DOCUMENT_EXTENSIONS,
   enforceOnlineGuestPolicy,
+  isValidPageRange,
+  isValidPaperSize,
   sanitizeFilename,
+  serializePrintJob,
   validateFileSignature
 } from '../middleware/security.js';
 import { ConverterError, convertToPdf } from '../services/converter.js';
@@ -41,6 +44,46 @@ export function ensurePrinterInDb(printer: any) {
     dbPrinter = db.prepare('SELECT * FROM printers WHERE id = ?').get(printer.id);
   }
   return dbPrinter;
+}
+
+export function authorizePrintDispatch(
+  user: { id: string; role: string },
+  dbPrinter: { id: string; is_enabled: number; display_name?: string },
+  printerDisplayName?: string
+): { allowed: true; settings: ReturnType<typeof getHostSettings> } | { allowed: false; status: number; message: string } {
+  const displayName = printerDisplayName || dbPrinter.display_name || dbPrinter.id;
+  if (dbPrinter.is_enabled === 0) {
+    return {
+      allowed: false,
+      status: 400,
+      message: `Printer '${displayName}' sedang dinonaktifkan oleh Admin.`
+    };
+  }
+
+  if (user.role !== 'admin') {
+    const db = getDatabase();
+    const perm = db
+      .prepare('SELECT can_print FROM user_printer_permissions WHERE user_id = ? AND printer_id = ?')
+      .get(user.id, dbPrinter.id) as { can_print: number } | undefined;
+    if (perm && perm.can_print === 0) {
+      return {
+        allowed: false,
+        status: 403,
+        message: `Akun Anda tidak memiliki izin untuk menggunakan printer '${displayName}'.`
+      };
+    }
+  }
+
+  const settings = getHostSettings();
+  if (user.role !== 'admin' && !isWithinAccessSchedule(settings.schedule)) {
+    return {
+      allowed: false,
+      status: 403,
+      message: `Pencetakan hanya diizinkan pada jam operasional (${settings.schedule.startTime} - ${settings.schedule.endTime}).`
+    };
+  }
+
+  return { allowed: true, settings };
 }
 
 export function registerPrinterRoutes(
@@ -162,15 +205,25 @@ export function registerPrinterRoutes(
     });
 
     const testPath = path.join(uploadDir, `testpage_${Date.now()}.pdf`);
-    fs.writeFileSync(testPath, await pdfDoc.save());
+    await fs.promises.writeFile(testPath, await pdfDoc.save());
 
-    const result = await printerService.printPdf(printer.id, testPath, {
-      copies: 1,
-      paperSize: 'A4',
-      orientation: 'portrait',
-      colorMode: 'color',
-      duplex: 'simplex'
-    });
+    let result;
+    try {
+      result = await printerService.printPdf(printer.id, testPath, {
+        copies: 1,
+        paperSize: 'A4',
+        orientation: 'portrait',
+        colorMode: 'color',
+        duplex: 'simplex'
+      });
+    } finally {
+      const cleanupTimer = setTimeout(() => {
+        try {
+          if (fs.existsSync(testPath)) fs.unlinkSync(testPath);
+        } catch {}
+      }, 5000);
+      cleanupTimer.unref?.();
+    }
 
     logAudit({ userId: req.user.id, action: 'printer.test_page', details: { printerId: printer.id, success: result.success }, ipAddress: req.ip });
 
@@ -180,7 +233,10 @@ export function registerPrinterRoutes(
     return { success: true, message: `Halaman uji berhasil dikirim ke '${printer.displayName}'.` };
   });
 
-  app.post('/api/v1/preview', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
+  app.post(
+    '/api/v1/preview',
+    { preHandler: [(app as any).authenticate, enforceOnlineGuestPolicy] },
+    async (req: any, reply) => {
     const data = await req.file();
     if (!data) {
       return reply.status(400).send({ success: false, message: 'File dokumen untuk pratinjau wajib disertakan.' });
@@ -248,31 +304,11 @@ export function registerPrinterRoutes(
       const db = getDatabase();
       const dbPrinter = ensurePrinterInDb(printer);
 
-      if (dbPrinter.is_enabled === 0) {
-        return reply.status(400).send({ success: false, message: `Printer '${printer.displayName}' sedang dinonaktifkan oleh Admin.` });
+      const authz = authorizePrintDispatch(req.user, dbPrinter, printer.displayName);
+      if (!authz.allowed) {
+        return reply.status(authz.status).send({ success: false, message: authz.message });
       }
-
-      // Check per-printer permission (admin always allowed)
-      if (req.user.role !== 'admin') {
-        const perm = db
-          .prepare('SELECT can_print FROM user_printer_permissions WHERE user_id = ? AND printer_id = ?')
-          .get(req.user.id, dbPrinter.id) as { can_print: number } | undefined;
-        if (perm && perm.can_print === 0) {
-          return reply.status(403).send({
-            success: false,
-            message: `Akun Anda tidak memiliki izin untuk menggunakan printer '${printer.displayName}'.`
-          });
-        }
-      }
-
-      // Check access schedule for non-admin
-      const settings = getHostSettings();
-      if (req.user.role !== 'admin' && !isWithinAccessSchedule(settings.schedule)) {
-        return reply.status(403).send({
-          success: false,
-          message: `Pencetakan hanya diizinkan pada jam operasional (${settings.schedule.startTime} - ${settings.schedule.endTime}).`
-        });
-      }
+      const settings = authz.settings;
 
       // Check quota upfront
       const quota = ensureFreshQuota(req.user.id);
@@ -318,7 +354,23 @@ export function registerPrinterRoutes(
       // Non-admins cannot escalate job priority above normal
       if (req.user.role !== 'admin') {
         printOptions.priority = 'normal';
+      } else if (printOptions.priority && !['low', 'normal', 'high', 'urgent'].includes(printOptions.priority)) {
+        printOptions.priority = 'normal';
       }
+
+      if (printOptions.paperSize && !isValidPaperSize(printOptions.paperSize)) {
+        return reply.status(400).send({ success: false, message: 'Ukuran kertas tidak valid.' });
+      }
+      if (printOptions.pageRange && !isValidPageRange(printOptions.pageRange)) {
+        return reply.status(400).send({ success: false, message: 'Format rentang halaman tidak valid.' });
+      }
+      printOptions.orientation = printOptions.orientation === 'landscape' ? 'landscape' : 'portrait';
+      printOptions.colorMode = printOptions.colorMode === 'monochrome' ? 'monochrome' : 'color';
+      printOptions.duplex =
+        printOptions.duplex === 'duplex_long' || printOptions.duplex === 'duplex_short'
+          ? printOptions.duplex
+          : 'simplex';
+      printOptions.scale = Math.min(Math.max(Number(printOptions.scale) || 100, 50), 150);
 
       const rawBuffer = await data.toBuffer();
       const sigCheck = validateFileSignature(rawBuffer, fileExt);
@@ -348,10 +400,32 @@ export function registerPrinterRoutes(
         return reply.status(400).send({ success: false, message: `Gagal memproses berkas: ${err.message || 'File rusak'}` });
       }
 
-      const copies = Math.min(Math.max(Number(printOptions.copies) || 1, 1), 99);
+      const copies = Math.min(Math.max(Math.floor(Number(printOptions.copies) || 1), 1), 99);
       const totalPagesToDeduct = copies * pagesCount;
 
-      if (quota && quota.period_type !== 'unlimited' && quota.used_pages + totalPagesToDeduct > quota.max_pages) {
+      // Determine initial workflow state (Secure Print PIN vs Guest Approval vs Direct Queue)
+      const isHeldForPin = Boolean(printOptions.holdForPin || (printOptions.pinCode && printOptions.pinCode.trim().length > 0));
+      const pinCode = isHeldForPin ? String(printOptions.pinCode || '').trim() : null;
+      if (isHeldForPin && (!pinCode || !/^\d{4,6}$/.test(pinCode))) {
+        return reply.status(400).send({ success: false, message: 'Secure Print memerlukan kode PIN 4 sampai 6 digit angka.' });
+      }
+
+      const needsGuestApproval = !isHeldForPin && req.user.role === 'guest' && settings.requireGuestApproval;
+      const initialStatus = isHeldForPin ? 'held_for_pin' : needsGuestApproval ? 'pending_approval' : 'queued';
+
+      // Atomically reserve quota for immediately queued jobs to prevent TOCTOU bypass
+      let quotaReserved = false;
+      if (initialStatus === 'queued') {
+        const reserved = reserveQuotaPages(req.user.id, totalPagesToDeduct);
+        if (!reserved.ok) {
+          const q = reserved.quota;
+          return reply.status(403).send({
+            success: false,
+            message: `Kuota cetak Anda (${q?.used_pages ?? 0}/${q?.max_pages ?? 0}) tidak mencukupi untuk mencetak ${totalPagesToDeduct} halaman.`
+          });
+        }
+        quotaReserved = true;
+      } else if (quota && quota.period_type !== 'unlimited' && quota.used_pages + totalPagesToDeduct > quota.max_pages) {
         return reply.status(403).send({
           success: false,
           message: `Kuota cetak Anda (${quota.used_pages}/${quota.max_pages}) tidak mencukupi untuk mencetak ${totalPagesToDeduct} halaman.`
@@ -360,46 +434,45 @@ export function registerPrinterRoutes(
 
       const jobId = `job-${Date.now()}-${uuidv4().slice(0, 8)}`;
       const savedFilePath = path.join(uploadDir, `${jobId}.pdf`);
-      fs.writeFileSync(savedFilePath, finalBuffer);
+      try {
+        await fs.promises.writeFile(savedFilePath, finalBuffer);
 
-      // Determine initial workflow state (Secure Print PIN vs Guest Approval vs Direct Queue)
-      const isHeldForPin = Boolean(printOptions.holdForPin || (printOptions.pinCode && printOptions.pinCode.trim().length > 0));
-      const pinCode = isHeldForPin ? String(printOptions.pinCode || '').trim() : null;
-      if (isHeldForPin && (!pinCode || !/^\d{4,6}$/.test(pinCode))) {
-        try { fs.unlinkSync(savedFilePath); } catch {}
-        return reply.status(400).send({ success: false, message: 'Secure Print memerlukan kode PIN 4 sampai 6 digit angka.' });
+        db.prepare(`
+          INSERT INTO print_jobs (
+            id, user_id, printer_id, file_name, file_path, file_size,
+            pages_count, copies, color_mode, duplex, paper_size, orientation,
+            page_range, scale, priority, status, pin_code
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          jobId,
+          req.user.id,
+          dbPrinter.id,
+          cleanFilename,
+          savedFilePath,
+          finalBuffer.length,
+          pagesCount,
+          copies,
+          printOptions.colorMode || 'color',
+          printOptions.duplex || 'simplex',
+          printOptions.paperSize || 'A4',
+          printOptions.orientation || 'portrait',
+          printOptions.pageRange || null,
+          printOptions.scale || 100,
+          printOptions.priority || 'normal',
+          initialStatus,
+          pinCode
+        );
+      } catch (err) {
+        if (quotaReserved) {
+          refundQuotaPages(req.user.id, totalPagesToDeduct);
+        }
+        try {
+          if (fs.existsSync(savedFilePath)) fs.unlinkSync(savedFilePath);
+        } catch {}
+        throw err;
       }
 
-      const needsGuestApproval = !isHeldForPin && req.user.role === 'guest' && settings.requireGuestApproval;
-      const initialStatus = isHeldForPin ? 'held_for_pin' : needsGuestApproval ? 'pending_approval' : 'queued';
-
-      db.prepare(`
-        INSERT INTO print_jobs (
-          id, user_id, printer_id, file_name, file_path, file_size,
-          pages_count, copies, color_mode, duplex, paper_size, orientation,
-          page_range, scale, priority, status, pin_code
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        jobId,
-        req.user.id,
-        dbPrinter.id,
-        cleanFilename,
-        savedFilePath,
-        finalBuffer.length,
-        pagesCount,
-        copies,
-        printOptions.colorMode || 'color',
-        printOptions.duplex || 'simplex',
-        printOptions.paperSize || 'A4',
-        printOptions.orientation || 'portrait',
-        printOptions.pageRange || null,
-        printOptions.scale || 100,
-        printOptions.priority || 'normal',
-        initialStatus,
-        pinCode
-      );
-
-      const insertedJob = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId);
+      const insertedJob = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId));
       eventBus.emitEvent('job:created', insertedJob, req.user.id);
 
       if (initialStatus === 'held_for_pin') {
@@ -411,7 +484,7 @@ export function registerPrinterRoutes(
       }
 
       if (initialStatus === 'pending_approval') {
-        eventBus.emitEvent('approval:needed', insertedJob);
+        eventBus.emitEvent('approval:needed', insertedJob, req.user.id);
         return {
           success: true,
           message: 'Dokumen tamu menunggu persetujuan Admin sebelum dicetak.',
@@ -419,7 +492,7 @@ export function registerPrinterRoutes(
         };
       }
 
-      const execPromise = queueWorker.enqueueExecution(dbPrinter.id, jobId, printOptions.priority || 'normal');
+      const execPromise = queueWorker.enqueueExecution(dbPrinter.id, jobId, printOptions.priority || 'normal', quotaReserved);
       execPromise.catch(() => {});
 
       const isAsync = (req.query as any)?.async === '1' || (printOptions as any).async === true;
@@ -445,7 +518,7 @@ export function registerPrinterRoutes(
       if (timer) clearTimeout(timer);
 
       if (raceResult === raceToken) {
-        const latestJob = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId) || insertedJob;
+        const latestJob = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId)) || insertedJob;
         return {
           success: true,
           queued: true,

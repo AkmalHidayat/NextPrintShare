@@ -2,6 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { getDatabase, getHostSettings, parseSqliteTimestampMs } from '../db/index.js';
 
+function isInsideDir(filePath: string, dirPath: string): boolean {
+  const resolvedFile = path.resolve(filePath);
+  const resolvedDir = path.resolve(dirPath);
+  const rel = path.relative(resolvedDir, resolvedFile);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
 export function runCleanup(uploadDir: string, scansDir: string): { removedFiles: number } {
   let removedFiles = 0;
 
@@ -35,7 +42,7 @@ export function runCleanup(uploadDir: string, scansDir: string): { removedFiles:
       const refTime = parseSqliteTimestampMs(job.finished_at || job.created_at);
       if (!Number.isNaN(refTime) && refTime < printCutoffMs && job.file_path) {
         const resolved = path.resolve(job.file_path);
-        if (!activePrintPaths.has(resolved) && fs.existsSync(resolved)) {
+        if (isInsideDir(resolved, uploadDir) && !activePrintPaths.has(resolved) && fs.existsSync(resolved)) {
           try {
             fs.unlinkSync(resolved);
             removedFiles++;
@@ -57,7 +64,7 @@ export function runCleanup(uploadDir: string, scansDir: string): { removedFiles:
       const refTime = parseSqliteTimestampMs(sJob.finished_at || sJob.created_at);
       if (!Number.isNaN(refTime) && refTime < scanCutoffMs && sJob.file_path) {
         const resolved = path.resolve(sJob.file_path);
-        if (fs.existsSync(resolved)) {
+        if ((isInsideDir(resolved, scansDir) || isInsideDir(resolved, uploadDir)) && fs.existsSync(resolved)) {
           try {
             fs.unlinkSync(resolved);
             removedFiles++;
@@ -82,6 +89,17 @@ export function runCleanup(uploadDir: string, scansDir: string): { removedFiles:
           }
         } catch {}
       }
+    }
+    // 4. Prune expired pairing codes (> 1 day old) and old audit logs (> 90 days / keep latest 10000)
+    try {
+      db.prepare("DELETE FROM pairing_codes WHERE expires_at < datetime('now', '-1 day')").run();
+      db.prepare("DELETE FROM audit_logs WHERE created_at < datetime('now', '-90 days')").run();
+      db.prepare(`
+        DELETE FROM audit_logs
+        WHERE id NOT IN (SELECT id FROM audit_logs ORDER BY id DESC LIMIT 10000)
+      `).run();
+    } catch {
+      // Non-fatal DB pruning
     }
   } catch {
     // Cleanup never crashes server loop

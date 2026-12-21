@@ -1,14 +1,15 @@
 import { Scanner, ScanJobOptions } from '@nextprintshare/common';
 import { IScannerService, ScanResult } from './interface.js';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { MockScannerService } from './mock.js';
 import { convertToPdf } from '../../services/converter.js';
+import { toPowerShellEncodedCommand } from '../../middleware/security.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export class WindowsScannerService implements IScannerService {
   private fallbackMock = new MockScannerService();
@@ -33,7 +34,11 @@ export class WindowsScannerService implements IScannerService {
         }
       `.replace(/\r?\n/g, ' ');
 
-      const { stdout } = await execAsync(`powershell -NoProfile -NonInteractive -Command "${psScript}"`, { windowsHide: true });
+      const { stdout } = await execFileAsync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(psScript)],
+        { windowsHide: true, timeout: 15000 }
+      );
       if (stdout && stdout.trim()) {
         const parsed = JSON.parse(stdout.trim());
         const devices = Array.isArray(parsed) ? parsed : [parsed];
@@ -112,7 +117,11 @@ export class WindowsScannerService implements IScannerService {
         `$converted.SaveFile('${escapedOutPath}')`
       ].join('; ');
 
-      await execAsync(`powershell -NoProfile -NonInteractive -Command "${psScan}"`, { timeout: 45000, windowsHide: true });
+      await execFileAsync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(psScan)],
+        { timeout: 45000, windowsHide: true }
+      );
 
       if (format === 'pdf') {
         const imgBuf = fs.readFileSync(tempImgPath);

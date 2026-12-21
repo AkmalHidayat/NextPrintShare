@@ -1,16 +1,16 @@
 import { Printer, PrintJobOptions, HardwareStatus } from '@nextprintshare/common';
 import { IPrinterService, PrintResult } from './interface.js';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import crypto from 'node:crypto';
+import { isValidPageRange, isValidPaperSize } from '../../middleware/security.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export class CupsPrinterService implements IPrinterService {
   async getPrinters(): Promise<Printer[]> {
     try {
-      // Execute lpstat -p -d to get printers and default printer
-      const { stdout: pOut } = await execAsync('lpstat -p -d').catch(() => ({ stdout: '' }));
+      const { stdout: pOut } = await execFileAsync('lpstat', ['-p', '-d']).catch(() => ({ stdout: '' }));
       if (!pOut) return [];
 
       const lines = pOut.split('\n');
@@ -61,17 +61,25 @@ export class CupsPrinterService implements IPrinterService {
       return { success: false, message: `CUPS printer '${printerId}' not found.` };
     }
 
+    if (options.paperSize && !isValidPaperSize(options.paperSize)) {
+      return { success: false, message: 'Ukuran kertas tidak valid.' };
+    }
+    if (options.pageRange && !isValidPageRange(options.pageRange)) {
+      return { success: false, message: 'Rentang halaman tidak valid.' };
+    }
+
     try {
       const args: string[] = ['-d', printer.systemName];
+      const copies = Math.min(Math.max(Math.floor(Number(options.copies) || 1), 1), 99);
 
-      if (options.copies && options.copies > 1) {
-        args.push('-n', options.copies.toString());
+      if (copies > 1) {
+        args.push('-n', copies.toString());
       }
-      if (options.pageRange) {
-        args.push('-P', options.pageRange);
+      if (options.pageRange && options.pageRange.trim()) {
+        args.push('-P', options.pageRange.trim());
       }
-      if (options.paperSize) {
-        args.push('-o', `media=${options.paperSize}`);
+      if (options.paperSize && options.paperSize.trim()) {
+        args.push('-o', `media=${options.paperSize.trim()}`);
       }
       if (options.orientation === 'landscape') {
         args.push('-o', 'landscape');
@@ -87,8 +95,8 @@ export class CupsPrinterService implements IPrinterService {
         args.push('-o', 'sides=one-sided');
       }
 
-      const cmd = `lp ${args.join(' ')} "${pdfPath}"`;
-      const { stdout } = await execAsync(cmd);
+      args.push('--', pdfPath);
+      const { stdout } = await execFileAsync('lp', args, { timeout: 30000 });
 
       return {
         success: true,

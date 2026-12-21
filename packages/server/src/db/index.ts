@@ -309,8 +309,21 @@ export function initDatabase(customPath?: string, forceDriver?: 'native' | 'wasm
   if (!userCols.has('must_change_password')) {
     db.exec('ALTER TABLE users ADD COLUMN must_change_password INTEGER NOT NULL DEFAULT 0;');
   }
+  if (!userCols.has('token_version')) {
+    db.exec('ALTER TABLE users ADD COLUMN token_version INTEGER NOT NULL DEFAULT 0;');
+  }
 
   migratePrintJobsIfNeeded(db);
+
+  // Ensure secondary indexes for fast queries as history grows
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_print_jobs_user_created ON print_jobs(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_print_jobs_status ON print_jobs(status);
+    CREATE INDEX IF NOT EXISTS idx_scan_jobs_user_created ON scan_jobs(user_id, created_at);
+    CREATE INDEX IF NOT EXISTS idx_quotas_user ON quotas(user_id);
+    CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at);
+    CREATE INDEX IF NOT EXISTS idx_pairing_codes_expires ON pairing_codes(expires_at);
+  `);
 
   // Seed default users if empty
   const countRow = db.prepare('SELECT COUNT(*) as count FROM users').get() as { count: number } | undefined;
@@ -456,4 +469,83 @@ export function ensureFreshQuota(userId: string): any {
   }
 
   return quota;
+}
+
+export function reserveQuotaPages(userId: string, pages: number): { ok: boolean; quota: any } {
+  const safePages = Math.max(0, Math.floor(pages));
+  const quota = ensureFreshQuota(userId);
+  if (!quota || quota.period_type === 'unlimited' || safePages === 0) {
+    return { ok: true, quota };
+  }
+
+  const db = getDatabase();
+  const res = db
+    .prepare(
+      `UPDATE quotas
+       SET used_pages = used_pages + ?
+       WHERE user_id = ? AND (period_type = 'unlimited' OR used_pages + ? <= max_pages)`
+    )
+    .run(safePages, userId, safePages);
+
+  const changes = typeof res?.changes === 'number' ? res.changes : 0;
+  const latest = db.prepare('SELECT * FROM quotas WHERE user_id = ?').get(userId);
+  return { ok: changes > 0, quota: latest || quota };
+}
+
+export function refundQuotaPages(userId: string, pages: number): void {
+  const safePages = Math.max(0, Math.floor(pages));
+  if (safePages === 0) return;
+  try {
+    const db = getDatabase();
+    db.prepare(
+      `UPDATE quotas
+       SET used_pages = CASE WHEN used_pages >= ? THEN used_pages - ? ELSE 0 END
+       WHERE user_id = ? AND period_type != 'unlimited'`
+    ).run(safePages, safePages, userId);
+  } catch {
+    // Best-effort refund
+  }
+}
+
+export function resetStaleProcessingJobs(): number {
+  try {
+    const db = getDatabase();
+    const res = db
+      .prepare(
+        `UPDATE print_jobs
+         SET status = 'failed',
+             error_message = COALESCE(error_message, 'Server berhenti saat pencetakan berlangsung'),
+             finished_at = CURRENT_TIMESTAMP
+         WHERE status = 'processing'`
+      )
+      .run();
+    return typeof res?.changes === 'number' ? res.changes : 0;
+  } catch {
+    return 0;
+  }
+}
+
+let cachedServerVersion: string | null = null;
+
+export function resolveServerVersion(): string {
+  if (cachedServerVersion) return cachedServerVersion;
+  const candidates = [
+    path.resolve(__dirname, '../../package.json'),
+    path.resolve(process.cwd(), 'packages/server/package.json'),
+    path.resolve(process.cwd(), 'package.json')
+  ];
+  for (const cand of candidates) {
+    try {
+      if (fs.existsSync(cand)) {
+        const pkg = JSON.parse(fs.readFileSync(cand, 'utf8'));
+        if (pkg && typeof pkg.version === 'string' && pkg.version.trim()) {
+          const ver = pkg.version.trim();
+          cachedServerVersion = ver;
+          return ver;
+        }
+      }
+    } catch {}
+  }
+  cachedServerVersion = process.env.npm_package_version || '2.1.0';
+  return cachedServerVersion;
 }

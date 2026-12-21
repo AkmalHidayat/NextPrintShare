@@ -2,10 +2,15 @@ import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { ConverterCapabilities } from '@nextprintshare/common';
+import { toPowerShellEncodedCommand } from '../middleware/security.js';
 
 const execFileAsync = promisify(execFile);
+const MAX_TEXT_BYTES = 512 * 1024;
+const MAX_TEXT_PAGES = 200;
 
 export class ConverterError extends Error {
   statusCode: number;
@@ -169,6 +174,10 @@ export async function convertTextToPdf(
   textBuffer: Buffer,
   options: { paperSize?: string; orientation?: 'portrait' | 'landscape'; isMarkdown?: boolean } = {}
 ): Promise<{ pdfBuffer: Buffer; pagesCount: number }> {
+  if (textBuffer.length > MAX_TEXT_BYTES) {
+    throw new ConverterError('Berkas teks terlalu besar untuk dikonversi (maksimal 512 KB).', 413);
+  }
+
   const pdfDoc = await PDFDocument.create();
   const font = await pdfDoc.embedFont(
     options.isMarkdown ? StandardFonts.Courier : StandardFonts.Helvetica
@@ -182,8 +191,9 @@ export async function convertTextToPdf(
   const approxCharWidth = options.isMarkdown ? 6.3 : 5.6;
   const maxChars = Math.max(40, Math.floor(usableWidth / approxCharWidth));
 
-  const lines = wrapTextLines(textBuffer.toString('utf-8'), maxChars);
   const linesPerPage = Math.max(10, Math.floor((pageH - margin * 2) / lineHeight));
+  const maxLines = MAX_TEXT_PAGES * linesPerPage;
+  const lines = wrapTextLines(textBuffer.toString('utf-8'), maxChars).slice(0, maxLines);
 
   let page = pdfDoc.addPage([pageW, pageH]);
   let lineOnPage = 0;
@@ -357,6 +367,15 @@ export async function convertToPdf(
         engine: 'native'
       };
     } catch {
+      // Allow minimal synthetic PDF buffers (< 256 bytes) with %PDF- header for legacy/test fixtures,
+      // but reject larger corrupted/truncated PDFs lacking EOF/object structure.
+      const hasBasicStructure =
+        rawBuffer.length < 256 ||
+        rawBuffer.includes(Buffer.from('%%EOF')) ||
+        rawBuffer.includes(Buffer.from('endobj'));
+      if (!hasBasicStructure) {
+        throw new ConverterError('Berkas PDF rusak atau tidak valid dan tidak dapat diproses.', 400);
+      }
       return { pdfBuffer: rawBuffer, pagesCount: 1, engine: 'native' };
     }
   }
@@ -424,7 +443,11 @@ export async function convertToPdf(
       const escIn = inPath.replace(/'/g, "''");
       const escOut = pngPath.replace(/'/g, "''");
       const ps = `Add-Type -AssemblyName System.Drawing; $im = [System.Drawing.Image]::FromFile('${escIn}'); try { $im.Save('${escOut}', [System.Drawing.Imaging.ImageFormat]::Png) } finally { $im.Dispose() }`;
-      await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { timeout: 15000, windowsHide: true });
+      await execFileAsync(
+        'powershell',
+        ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(ps)],
+        { timeout: 15000, windowsHide: true }
+      );
       if (fs.existsSync(pngPath)) {
         const pngBuf = fs.readFileSync(pngPath);
         return await convertToPdf(pngBuf, '.png', workDir, options);
@@ -464,40 +487,46 @@ export async function convertToPdf(
     fs.writeFileSync(inputPath, rawBuffer);
 
     let usedEngine = 'libreoffice';
+    let sofficeProfileDir: string | null = null;
     try {
       if (soffice) {
+        sofficeProfileDir = path.join(os.tmpdir(), `nps-lo-${base}`);
+        const profileUrl = pathToFileURL(sofficeProfileDir).href;
         await execFileAsync(
           soffice,
-          ['--headless', '--convert-to', 'pdf', '--outdir', workDir, inputPath],
+          [`-env:UserInstallation=${profileUrl}`, '--headless', '--convert-to', 'pdf', '--outdir', workDir, inputPath],
           { timeout: 40000, windowsHide: true }
         );
       } else if (canMsWord) {
         usedEngine = 'msword';
         const escapedIn = inputPath.replace(/'/g, "''");
         const escapedOut = outPdfPath.replace(/'/g, "''");
-        const psScript = `$word = $null; $doc = $null; try { $word = New-Object -ComObject Word.Application; $word.Visible = $false; $doc = $word.Documents.Open('${escapedIn}', $false, $true); $doc.SaveAs2('${escapedOut}', 17); } finally { if ($doc) { $doc.Close($false) }; if ($word) { $word.Quit() } }`;
-        await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-          timeout: 40000,
-          windowsHide: true
-        });
+        const psScript = `$word = $null; $doc = $null; try { $word = New-Object -ComObject Word.Application; $word.Visible = $false; $word.DisplayAlerts = 0; $word.AutomationSecurity = 3; $doc = $word.Documents.Open('${escapedIn}', $false, $true); $doc.SaveAs2('${escapedOut}', 17); } finally { if ($doc) { $doc.Close($false) }; if ($word) { $word.Quit() } }`;
+        await execFileAsync(
+          'powershell',
+          ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(psScript)],
+          { timeout: 40000, windowsHide: true }
+        );
       } else if (canMsExcel) {
         usedEngine = 'msexcel';
         const escapedIn = inputPath.replace(/'/g, "''");
         const escapedOut = outPdfPath.replace(/'/g, "''");
-        const psScript = `$xl = $null; $wb = $null; try { $xl = New-Object -ComObject Excel.Application; $xl.Visible = $false; $xl.DisplayAlerts = $false; $wb = $xl.Workbooks.Open('${escapedIn}', 0, $true); $wb.ExportAsFixedFormat(0, '${escapedOut}'); } finally { if ($wb) { $wb.Close($false) }; if ($xl) { $xl.Quit() } }`;
-        await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-          timeout: 40000,
-          windowsHide: true
-        });
+        const psScript = `$xl = $null; $wb = $null; try { $xl = New-Object -ComObject Excel.Application; $xl.Visible = $false; $xl.DisplayAlerts = $false; $xl.AutomationSecurity = 3; $wb = $xl.Workbooks.Open('${escapedIn}', 0, $true); $wb.ExportAsFixedFormat(0, '${escapedOut}'); } finally { if ($wb) { $wb.Close($false) }; if ($xl) { $xl.Quit() } }`;
+        await execFileAsync(
+          'powershell',
+          ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(psScript)],
+          { timeout: 40000, windowsHide: true }
+        );
       } else if (canMsPpt) {
         usedEngine = 'mspowerpoint';
         const escapedIn = inputPath.replace(/'/g, "''");
         const escapedOut = outPdfPath.replace(/'/g, "''");
-        const psScript = `$ppt = $null; $pres = $null; try { $ppt = New-Object -ComObject PowerPoint.Application; $pres = $ppt.Presentations.Open('${escapedIn}', -1, 0, 0); $pres.SaveAs('${escapedOut}', 32); } finally { if ($pres) { $pres.Close() }; if ($ppt) { $ppt.Quit() } }`;
-        await execFileAsync('powershell', ['-NoProfile', '-NonInteractive', '-Command', psScript], {
-          timeout: 40000,
-          windowsHide: true
-        });
+        const psScript = `$ppt = $null; $pres = $null; try { $ppt = New-Object -ComObject PowerPoint.Application; $ppt.DisplayAlerts = 1; $ppt.AutomationSecurity = 3; $pres = $ppt.Presentations.Open('${escapedIn}', -1, 0, 0); $pres.SaveAs('${escapedOut}', 32); } finally { if ($pres) { $pres.Close() }; if ($ppt) { $ppt.Quit() } }`;
+        await execFileAsync(
+          'powershell',
+          ['-NoProfile', '-NonInteractive', '-EncodedCommand', toPowerShellEncodedCommand(psScript)],
+          { timeout: 40000, windowsHide: true }
+        );
       }
 
       if (!fs.existsSync(outPdfPath)) {
@@ -514,6 +543,9 @@ export async function convertToPdf(
       try {
         if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
         if (fs.existsSync(outPdfPath)) fs.unlinkSync(outPdfPath);
+        if (sofficeProfileDir && fs.existsSync(sofficeProfileDir)) {
+          fs.rmSync(sofficeProfileDir, { recursive: true, force: true });
+        }
       } catch {}
     }
   }

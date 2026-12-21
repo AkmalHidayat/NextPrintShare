@@ -1,4 +1,4 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { CheckCircle, AlertCircle, Info, X } from 'lucide-react';
 
 export type ToastType = 'success' | 'error' | 'info';
@@ -17,18 +17,33 @@ const ToastContext = createContext<ToastContextValue | null>(null);
 
 export function ToastProvider({ children }: { children: React.ReactNode }) {
   const [items, setItems] = useState<ToastItem[]>([]);
+  const timersRef = useRef<Map<number, ReturnType<typeof setTimeout>>>(new Map());
+
+  useEffect(() => {
+    return () => {
+      timersRef.current.forEach(timer => clearTimeout(timer));
+      timersRef.current.clear();
+    };
+  }, []);
+
+  const dismiss = useCallback((id: number) => {
+    const timer = timersRef.current.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      timersRef.current.delete(id);
+    }
+    setItems(prev => prev.filter(item => item.id !== id));
+  }, []);
 
   const showToast = useCallback((type: ToastType, message: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
     setItems(prev => [...prev.slice(-3), { id, type, message }]);
-    setTimeout(() => {
+    const timer = setTimeout(() => {
+      timersRef.current.delete(id);
       setItems(prev => prev.filter(item => item.id !== id));
     }, 4500);
+    timersRef.current.set(id, timer);
   }, []);
-
-  const dismiss = (id: number) => {
-    setItems(prev => prev.filter(item => item.id !== id));
-  };
 
   return (
     <ToastContext.Provider value={{ showToast }}>
@@ -41,22 +56,22 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
             style={{
               background:
                 item.type === 'success'
-                  ? 'var(--success)'
+                  ? 'var(--toast-success)'
                   : item.type === 'error'
-                  ? 'var(--danger)'
-                  : 'var(--primary)'
+                  ? 'var(--toast-danger)'
+                  : 'var(--toast-info)'
             }}
           >
             {item.type === 'success' ? (
-              <CheckCircle size={18} />
+              <CheckCircle size={18} aria-hidden="true" />
             ) : item.type === 'error' ? (
-              <AlertCircle size={18} />
+              <AlertCircle size={18} aria-hidden="true" />
             ) : (
-              <Info size={18} />
+              <Info size={18} aria-hidden="true" />
             )}
             <span style={{ flex: 1 }}>{item.message}</span>
-            <button onClick={() => dismiss(item.id)} aria-label="Tutup notifikasi" style={{ opacity: 0.85 }}>
-              <X size={15} />
+            <button type="button" onClick={() => dismiss(item.id)} aria-label="Tutup notifikasi" style={{ opacity: 0.9 }}>
+              <X size={15} aria-hidden="true" />
             </button>
           </div>
         ))}

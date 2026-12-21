@@ -109,6 +109,7 @@ function parseIppMessage(buf) {
 
   let offset = 8;
   let lastAttrName = '';
+  let currentMemberName = '';
 
   while (offset < buf.length) {
     const tag = buf[offset++];
@@ -120,6 +121,7 @@ function parseIppMessage(buf) {
     }
     if (tag <= 0x0f) {
       lastAttrName = '';
+      currentMemberName = '';
       continue;
     }
     if (offset + 2 > buf.length) break;
@@ -128,7 +130,10 @@ function parseIppMessage(buf) {
     if (offset + nameLen > buf.length) break;
     const rawName = nameLen > 0 ? buf.subarray(offset, offset + nameLen).toString('utf8') : '';
     offset += nameLen;
-    if (rawName) lastAttrName = rawName;
+    if (rawName) {
+      lastAttrName = rawName;
+      currentMemberName = '';
+    }
     if (offset + 2 > buf.length) break;
     const valLen = buf.readUInt16BE(offset);
     offset += 2;
@@ -136,10 +141,20 @@ function parseIppMessage(buf) {
     const valBuf = buf.subarray(offset, offset + valLen);
     offset += valLen;
 
-    if (lastAttrName) {
-      const list = msg.attributes.get(lastAttrName) || [];
+    if (tag === 0x4a) {
+      currentMemberName = valBuf.toString('utf8');
+      continue;
+    }
+    if (tag === 0x34 || tag === 0x37) {
+      if (tag === 0x37) currentMemberName = '';
+      continue;
+    }
+
+    const attrKey = currentMemberName || lastAttrName;
+    if (attrKey) {
+      const list = msg.attributes.get(attrKey) || [];
       list.push(valBuf);
-      msg.attributes.set(lastAttrName, list);
+      msg.attributes.set(attrKey, list);
     }
   }
 
@@ -226,6 +241,7 @@ function createPrinterAttributesResponse(req, printerName, printerUri) {
     encodeAttr(0x49, 'document-format-default', 'application/pdf'),
     encodeAttr(0x49, 'document-format-supported', 'application/pdf'),
     encodeAttr(0x49, '', 'image/jpeg'),
+    encodeAttr(0x49, '', 'image/png'),
     encodeAttr(0x44, 'pdf-versions-supported', 'adobe-1.4'),
     encodeAttr(0x44, '', 'adobe-1.7'),
     encodeAttr(0x44, '', 'iso-32000-1_2008'),
@@ -286,13 +302,28 @@ function parseJobOptions(ippReq) {
   const orientation = orientCode === 4 || orientCode === 5 ? 'landscape' : 'portrait';
 
   const mediaAttr = (ippReq.getStringAttr('media') || '').toLowerCase();
-  const paperSize = mediaAttr.includes('letter')
-    ? 'Letter'
-    : mediaAttr.includes('legal')
-      ? 'Legal'
-      : mediaAttr.includes('f4') || mediaAttr.includes('folio')
-        ? 'F4'
-        : 'A4';
+  let paperSize = 'A4';
+  if (mediaAttr.includes('letter')) {
+    paperSize = 'Letter';
+  } else if (mediaAttr.includes('legal')) {
+    paperSize = 'Legal';
+  } else if (mediaAttr.includes('f4') || mediaAttr.includes('folio')) {
+    paperSize = 'F4';
+  } else {
+    const xDim = ippReq.getIntAttr('x-dimension');
+    const yDim = ippReq.getIntAttr('y-dimension');
+    if (xDim && yDim) {
+      const shortSide = Math.min(xDim, yDim);
+      const longSide = Math.max(xDim, yDim);
+      if (Math.abs(shortSide - 21590) <= 600 && Math.abs(longSide - 27940) <= 600) {
+        paperSize = 'Letter';
+      } else if (Math.abs(shortSide - 21590) <= 600 && Math.abs(longSide - 35560) <= 600) {
+        paperSize = 'Legal';
+      } else if (Math.abs(shortSide - 21500) <= 700 && Math.abs(longSide - 33000) <= 700) {
+        paperSize = 'F4';
+      }
+    }
+  }
 
   return { jobName, copies, colorMode, duplex, paperSize, orientation };
 }
@@ -356,9 +387,37 @@ function createRelayServer(onDocument) {
       return;
     }
 
+    const MAX_BODY_BYTES = 100 * 1024 * 1024;
     const chunks = [];
-    req.on('data', (chunk) => chunks.push(chunk));
+    let totalBytes = 0;
+    let payloadTooLarge = false;
+
+    req.on('error', () => {
+      if (!res.headersSent) {
+        res.writeHead(400);
+        res.end();
+      }
+    });
+
+    req.on('data', (chunk) => {
+      if (payloadTooLarge) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_BODY_BYTES) {
+        payloadTooLarge = true;
+        chunks.length = 0;
+        if (!res.headersSent) {
+          res.writeHead(413, { 'Content-Type': 'application/ipp' });
+          res.end(Buffer.from([2, 0, 0x04, 0x08, 0, 0, 0, 1, 0x03]));
+        }
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+
     req.on('end', () => {
+      if (payloadTooLarge || res.writableEnded) return;
+      try {
       const rawBuffer = Buffer.concat(chunks);
       if (rawBuffer.length < 8) {
         res.writeHead(200, { 'Content-Type': 'application/ipp' });
@@ -465,6 +524,12 @@ function createRelayServer(onDocument) {
 
       res.writeHead(200, { 'Content-Type': 'application/ipp' });
       res.end(createResponse(ippReq, 0x0000));
+      } catch {
+        if (!res.headersSent) {
+          res.writeHead(200, { 'Content-Type': 'application/ipp' });
+          res.end(Buffer.from([2, 0, 0x05, 0x00, 0, 0, 0, 1, 0x03]));
+        }
+      }
     });
   });
 }
@@ -511,6 +576,12 @@ async function startIppRelay({ preferredPort = 54322, onDocument } = {}) {
     url: `http://127.0.0.1:${boundPort}/ipp/print`,
     stop: () =>
       new Promise((resolve) => {
+        if (typeof server.closeIdleConnections === 'function') {
+          server.closeIdleConnections();
+        }
+        if (typeof server.closeAllConnections === 'function') {
+          server.closeAllConnections();
+        }
         server.close(() => resolve());
       }),
   };

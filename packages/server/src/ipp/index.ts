@@ -4,11 +4,13 @@ import path from 'node:path';
 import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { v4 as uuidv4 } from 'uuid';
-import { lanOnlyPreHandler } from '../middleware/security.js';
+import { PDFDocument } from 'pdf-lib';
+import { lanOnlyPreHandler, serializePrintJob } from '../middleware/security.js';
 import { getDatabase } from '../db/index.js';
 import { ensurePrinterInDb } from '../routes/printers.js';
 import { eventBus } from '../services/events.js';
 import { convertToPdf } from '../services/converter.js';
+import { PrintQueueWorker } from '../services/queue.js';
 
 function encodeAttr(tag: number, name: string, value: Buffer | string): Buffer {
   const nameBuf = Buffer.from(name, 'utf8');
@@ -309,7 +311,12 @@ interface IppJobRecord {
   reason: string;
 }
 
-export function registerIppRoutes(app: FastifyInstance, printerService: IPrinterService, uploadDir: string) {
+export function registerIppRoutes(
+  app: FastifyInstance,
+  printerService: IPrinterService,
+  queueWorker: PrintQueueWorker,
+  uploadDir: string
+) {
   let nextIppJobId = 1;
   const ippJobs = new Map<number, IppJobRecord>();
 
@@ -387,10 +394,36 @@ export function registerIppRoutes(app: FastifyInstance, printerService: IPrinter
       });
       pdfBuffer = converted.pdfBuffer;
       pagesCount = converted.pagesCount;
+    } else {
+      try {
+        const doc = await PDFDocument.load(documentData, { ignoreEncryption: true });
+        pagesCount = Math.max(1, doc.getPageCount());
+      } catch {
+        pagesCount = 1;
+      }
+    }
+
+    let dbPrinter: any = null;
+    let sysUser: { id: string } | undefined;
+    try {
+      const db = getDatabase();
+      dbPrinter = ensurePrinterInDb(targetPrinter);
+      if (dbPrinter && dbPrinter.is_enabled === 0) {
+        if (ippRecord) {
+          ippRecord.state = 8;
+          ippRecord.reason = 'printer-stopped';
+        }
+        return;
+      }
+      sysUser = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1").get() as
+        | { id: string }
+        | undefined;
+    } catch {
+      // Fallback dispatch if DB is unavailable
     }
 
     const tempPath = path.join(uploadDir, `ipp_${Date.now()}_${uuidv4().slice(0, 6)}.pdf`);
-    fs.writeFileSync(tempPath, pdfBuffer);
+    await fs.promises.writeFile(tempPath, pdfBuffer);
 
     const printOpts = {
       copies: meta.copies,
@@ -400,48 +433,15 @@ export function registerIppRoutes(app: FastifyInstance, printerService: IPrinter
       duplex: meta.duplex
     };
 
-    const runPrint = (dbJobId?: string) => {
-      printerService
-        .printPdf(targetPrinter.id, tempPath, printOpts)
-        .then((res) => {
-          if (ippRecord) {
-            ippRecord.state = res.success ? 9 : 8; // 9=completed, 8=aborted
-            ippRecord.reason = res.success ? 'job-completed-successfully' : 'job-completed-with-errors';
-          }
-          if (dbJobId) {
-            try {
-              const status = res.success ? 'completed' : 'failed';
-              getDatabase()
-                .prepare('UPDATE print_jobs SET status = ?, error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?')
-                .run(status, res.success ? null : res.message || 'IPP print failed', dbJobId);
-              eventBus.emitEvent('job:updated', { id: dbJobId, status });
-            } catch {
-              // ignore DB update errors on shutdown
-            }
-          }
-        })
-        .catch(() => {
-          if (ippRecord) {
-            ippRecord.state = 8;
-            ippRecord.reason = 'job-completed-with-errors';
-          }
-        });
-    };
-
-    try {
-      const db = getDatabase();
-      const dbPrinter = ensurePrinterInDb(targetPrinter);
-      const sysUser = db.prepare("SELECT id FROM users WHERE role = 'admin' ORDER BY created_at ASC LIMIT 1").get() as
-        | { id: string }
-        | undefined;
-
-      if (sysUser) {
+    if (dbPrinter && sysUser) {
+      try {
+        const db = getDatabase();
         const jobId = `ipp-${Date.now()}-${uuidv4().slice(0, 6)}`;
         db.prepare(`
           INSERT INTO print_jobs (
             id, user_id, printer_id, file_name, file_path, file_size,
             pages_count, copies, color_mode, duplex, paper_size, orientation, priority, status
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'normal', 'processing')
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'normal', 'queued')
         `).run(
           jobId,
           sysUser.id,
@@ -457,20 +457,48 @@ export function registerIppRoutes(app: FastifyInstance, printerService: IPrinter
           meta.orientation
         );
 
-        eventBus.emitEvent('job:created', {
-          id: jobId,
-          file_name: meta.jobName,
-          status: 'processing',
-          printerId: dbPrinter.id,
-        });
-        runPrint(jobId);
+        const inserted = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(jobId));
+        eventBus.emitEvent('job:created', inserted, sysUser.id);
+
+        queueWorker
+          .enqueueExecution(dbPrinter.id, jobId, 'normal', false)
+          .then((res: any) => {
+            if (ippRecord) {
+              ippRecord.state = res?.success ? 9 : 8;
+              ippRecord.reason = res?.success ? 'job-completed-successfully' : 'job-completed-with-errors';
+            }
+          })
+          .catch((err: any) => {
+            if (ippRecord) {
+              ippRecord.state = 8;
+              ippRecord.reason = 'job-completed-with-errors';
+            }
+            try {
+              getDatabase()
+                .prepare("UPDATE print_jobs SET status = 'failed', error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?")
+                .run(err?.message || 'IPP print failed', jobId);
+            } catch {}
+          });
         return;
+      } catch {
+        // Fallback direct dispatch if DB insert fails
       }
-    } catch {
-      // Fallback dispatch if DB is unavailable
     }
 
-    runPrint();
+    printerService
+      .printPdf(targetPrinter.id, tempPath, printOpts)
+      .then((res) => {
+        if (ippRecord) {
+          ippRecord.state = res.success ? 9 : 8;
+          ippRecord.reason = res.success ? 'job-completed-successfully' : 'job-completed-with-errors';
+        }
+      })
+      .catch(() => {
+        if (ippRecord) {
+          ippRecord.state = 8;
+          ippRecord.reason = 'job-completed-with-errors';
+        }
+      });
   };
 
   const handleIpp = async (req: any, reply: any) => {
@@ -640,9 +668,13 @@ export function registerIppRoutes(app: FastifyInstance, printerService: IPrinter
     return reply.send(responseBuf);
   };
 
-  app.addContentTypeParser('application/ipp', { parseAs: 'buffer' }, (req, body, done) => {
-    done(null, body);
-  });
+  app.addContentTypeParser(
+    'application/ipp',
+    { parseAs: 'buffer', bodyLimit: 50 * 1024 * 1024 },
+    (_req, body, done) => {
+      done(null, body);
+    }
+  );
 
   app.get('/ipp/print', { preHandler: [lanOnlyPreHandler] }, async (_req, reply) => {
     return reply.type('text/plain').send('NextPrintShare IPP Everywhere endpoint ready.');

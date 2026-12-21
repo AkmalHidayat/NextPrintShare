@@ -128,7 +128,12 @@ export class TunnelManager {
         };
 
         let resolved = false;
+        let startTimeout: NodeJS.Timeout | null = null;
         const finish = () => {
+          if (startTimeout) {
+            clearTimeout(startTimeout);
+            startTimeout = null;
+          }
           if (!resolved) {
             resolved = true;
             resolve(this.getStatus());
@@ -136,6 +141,7 @@ export class TunnelManager {
         };
 
         const onData = (data: Buffer) => {
+          if (tunnelProcess !== proc) return;
           const text = data.toString();
           const match = text.match(/https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/);
           if (match && match[0]) {
@@ -153,6 +159,10 @@ export class TunnelManager {
         proc.stderr?.on('data', onData);
 
         proc.on('error', (err) => {
+          if (tunnelProcess !== proc) {
+            finish();
+            return;
+          }
           console.warn('[Tunnel] cloudflared binary gagal dijalankan:', err.message);
           activeTunnelStatus = {
             enabled: false,
@@ -165,6 +175,10 @@ export class TunnelManager {
         });
 
         proc.on('close', () => {
+          if (tunnelProcess !== proc) {
+            finish();
+            return;
+          }
           tunnelProcess = null;
           startTime = null;
           activeTunnelStatus = {
@@ -177,7 +191,8 @@ export class TunnelManager {
           finish();
         });
 
-        setTimeout(finish, 12000);
+        startTimeout = setTimeout(finish, 12000);
+        startTimeout.unref?.();
       } catch (err: any) {
         activeTunnelStatus = {
           enabled: false,
@@ -230,7 +245,13 @@ export class TunnelManager {
         };
 
         let resolved = false;
+        let hasConnected = false;
+        let startTimeout: NodeJS.Timeout | null = null;
         const finish = () => {
+          if (startTimeout) {
+            clearTimeout(startTimeout);
+            startTimeout = null;
+          }
           if (!resolved) {
             resolved = true;
             resolve(this.getStatus());
@@ -238,8 +259,10 @@ export class TunnelManager {
         };
 
         const onData = (data: Buffer) => {
+          if (tunnelProcess !== proc) return;
           const text = data.toString();
           if (text.includes('Registered tunnel connection') || text.includes('Connection')) {
+            hasConnected = true;
             reconnectAttempt = 0;
             eventBus.emitEvent('tunnel:updated', this.getStatus());
             finish();
@@ -250,6 +273,10 @@ export class TunnelManager {
         proc.stderr?.on('data', onData);
 
         proc.on('error', (err) => {
+          if (tunnelProcess !== proc) {
+            finish();
+            return;
+          }
           tunnelProcess = null;
           startTime = null;
           activeTunnelStatus = {
@@ -262,9 +289,13 @@ export class TunnelManager {
         });
 
         proc.on('close', (code) => {
+          if (tunnelProcess !== proc) {
+            finish();
+            return;
+          }
           tunnelProcess = null;
           startTime = null;
-          if (code && code !== 0 && !resolved) {
+          if (code && code !== 0 && !hasConnected) {
             activeTunnelStatus = {
               enabled: false,
               provider: 'none',
@@ -275,13 +306,14 @@ export class TunnelManager {
           }
           void BridgeReporter.stopReporting(false);
           eventBus.emitEvent('tunnel:updated', this.getStatus());
-          if (!intentionalStop && code === 0) {
+          if (!intentionalStop && (hasConnected || code === 0)) {
             scheduleReconnect();
           }
           finish();
         });
 
-        setTimeout(finish, 4000);
+        startTimeout = setTimeout(finish, 4000);
+        startTimeout.unref?.();
       } catch (err: any) {
         activeTunnelStatus = {
           enabled: false,
@@ -347,12 +379,21 @@ export class TunnelManager {
     return this.startCloudflareTunnel(localPort, config);
   }
 
-  static stopTunnel(): TunnelStatus {
+  static async stopTunnelAsync(): Promise<TunnelStatus> {
+    const bridgeStop = BridgeReporter.stopReporting(true);
+    const status = this.stopTunnel(false);
+    await bridgeStop;
+    return status;
+  }
+
+  static stopTunnel(notifyBridge = true): TunnelStatus {
     intentionalStop = true;
     clearReconnectTimer();
     reconnectAttempt = 0;
 
-    void BridgeReporter.stopReporting(true);
+    if (notifyBridge) {
+      void BridgeReporter.stopReporting(true);
+    }
 
     const previousProvider = activeTunnelStatus.provider;
     if (tunnelProcess) {

@@ -1,5 +1,6 @@
-import { FastifyReply } from 'fastify';
+import { FastifyReply, FastifyRequest } from 'fastify';
 import { EventEmitter } from 'node:events';
+import { isAllowedCorsOrigin } from '../middleware/security.js';
 
 export type ServerEventType =
   | 'job:created'
@@ -16,27 +17,35 @@ interface ClientConnection {
   reply: FastifyReply;
   userId: string;
   role: string;
+  cleanup: () => void;
 }
 
 class EventBus extends EventEmitter {
   private clients = new Map<number, ClientConnection>();
   private nextClientId = 1;
 
-  subscribe(reply: FastifyReply, user: { id: string; role: string }): void {
+  subscribe(reply: FastifyReply, user: { id: string; role: string }, req?: FastifyRequest): void {
     const id = this.nextClientId++;
 
-    reply.raw.writeHead(200, {
+    const headers: Record<string, string> = {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache, no-transform',
       Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
+      'X-Accel-Buffering': 'no',
+      'X-Content-Type-Options': 'nosniff'
+    };
 
+    const origin = req?.headers?.origin;
+    if (origin && isAllowedCorsOrigin(origin)) {
+      headers['Access-Control-Allow-Origin'] = origin;
+      headers['Access-Control-Allow-Credentials'] = 'true';
+      headers['Vary'] = 'Origin';
+    }
+
+    reply.raw.writeHead(200, headers);
     reply.raw.write(`event: connected\ndata: ${JSON.stringify({ ok: true, time: new Date().toISOString() })}\n\n`);
 
-    const conn: ClientConnection = { id, reply, userId: user.id, role: user.role };
-    this.clients.set(id, conn);
-
+    let cleaned = false;
     const heartbeat = setInterval(() => {
       try {
         reply.raw.write(': ping\n\n');
@@ -47,9 +56,14 @@ class EventBus extends EventEmitter {
     heartbeat.unref();
 
     const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeat);
       this.clients.delete(id);
     };
+
+    const conn: ClientConnection = { id, reply, userId: user.id, role: user.role, cleanup };
+    this.clients.set(id, conn);
 
     reply.raw.on('close', cleanup);
     reply.raw.on('error', cleanup);
@@ -57,17 +71,27 @@ class EventBus extends EventEmitter {
 
   emitEvent(type: ServerEventType, data: unknown, targetUserId?: string): void {
     const payload = `event: ${type}\ndata: ${JSON.stringify(data)}\n\n`;
-    for (const [id, client] of this.clients.entries()) {
+    for (const [, client] of this.clients.entries()) {
       if (targetUserId && client.role !== 'admin' && client.userId !== targetUserId) {
         continue;
       }
       try {
         client.reply.raw.write(payload);
       } catch {
-        this.clients.delete(id);
+        client.cleanup();
       }
     }
     this.emit(type, data);
+  }
+
+  closeAll(): void {
+    for (const [, client] of this.clients.entries()) {
+      client.cleanup();
+      try {
+        client.reply.raw.end();
+      } catch {}
+    }
+    this.clients.clear();
   }
 
   getClientCount(): number {

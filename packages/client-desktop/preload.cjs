@@ -5,6 +5,8 @@ contextBridge.exposeInMainWorld('npsClient', {
   getPathForFile: (file) => webUtils.getPathForFile(file),
   getRelayInfo: () => ipcRenderer.invoke('get-relay-info'),
   getRelayLogs: () => ipcRenderer.invoke('get-relay-logs'),
+  getBridgeUrl: () => ipcRenderer.invoke('get-bridge-url'),
+  setBridgeUrl: (url) => ipcRenderer.invoke('set-bridge-url', url),
   checkBridge: (payload) => ipcRenderer.invoke('check-bridge', payload),
   setDefaultPrinter: (payload) => ipcRenderer.invoke('set-default-printer', payload),
   getHosts: () => ipcRenderer.invoke('get-hosts'),
@@ -16,6 +18,7 @@ contextBridge.exposeInMainWorld('npsClient', {
   connectPassword: (payload) => ipcRenderer.invoke('connect-password', payload),
   fetchPrinters: (payload) => ipcRenderer.invoke('fetch-printers', payload),
   selectFile: () => ipcRenderer.invoke('select-file'),
+  selectFiles: () => ipcRenderer.invoke('select-files'),
   quickPrint: (payload) => ipcRenderer.invoke('quick-print', payload),
   installVirtualPrinter: (payload) => ipcRenderer.invoke('install-virtual-printer', payload),
   removeVirtualPrinter: (payload) => ipcRenderer.invoke('remove-virtual-printer', payload),
@@ -55,5 +58,10 @@ contextBridge.exposeInMainWorld('npsClient', {
     const handler = (_event, state) => callback(state);
     ipcRenderer.on('update-state', handler);
     return () => ipcRenderer.removeListener('update-state', handler);
+  },
+  onHostsUpdated: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on('hosts-updated', handler);
+    return () => ipcRenderer.removeListener('hosts-updated', handler);
   },
 });

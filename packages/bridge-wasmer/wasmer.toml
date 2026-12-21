@@ -1,6 +1,6 @@
 [package]
 name = "akmalhidayatwork/nextprintshare-bridge"
-version = "0.1.6"
+version = "0.1.7"
 description = "NextPrintShare Option B Frontend & Discovery Bridge for Wasmer Edge"
 entrypoint = "python"
 

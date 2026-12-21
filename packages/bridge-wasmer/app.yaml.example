@@ -9,13 +9,18 @@ env:
   LOGNAME: wasmer
   BRIDGE_SECRET: replace-with-strong-random-secret
   HOST_STALE_SECONDS: '300'
-  # Optional: isi variabel DB_* berikut untuk memakai Wasmer / Cloud MySQL Database
-  # Jika dikosongkan, app memakai SQLite lokal (BRIDGE_SQLITE_PATH)
+  # Set to '1' if using Cloudflare Named Tunnel or Tailscale Funnel custom domains
+  ALLOW_CUSTOM_TUNNEL_DOMAINS: '0'
+  # Short in-memory TTL cache (seconds) for /api/bridge/resolve (0 to disable)
+  RESOLVE_CACHE_TTL_SECONDS: '5'
+  # Optional: fill DB_* variables below to use Wasmer / Cloud MySQL Database
+  # If left empty, the app falls back to local SQLite (BRIDGE_SQLITE_PATH)
   DB_HOST: ''
   DB_PORT: '3306'
   DB_USER: ''
   DB_PASSWORD: ''
   DB_NAME: ''
+  DB_SSL: '0'
 cli_args:
 - -m
 - flask

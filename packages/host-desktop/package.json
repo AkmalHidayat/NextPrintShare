@@ -1,6 +1,6 @@
 {
   "name": "@nextprintshare/host-desktop",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "NextPrintShare Host Server - Aplikasi Desktop Latar Belakang & System Tray",
   "author": "NextPrintShare",
   "main": "main.cjs",
@@ -80,7 +80,7 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
+      "allowToChangeInstallationDirectory": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "runAfterFinish": true

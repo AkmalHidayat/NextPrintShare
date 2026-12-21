@@ -1,6 +1,6 @@
 {
   "name": "@nextprintshare/client-desktop",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "NextPrintShare Klien Desktop - Deteksi Host Otomatis, Quick Drop & Printer Virtual",
   "author": "NextPrintShare",
   "main": "main.cjs",
@@ -56,7 +56,7 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
+      "allowToChangeInstallationDirectory": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "runAfterFinish": true

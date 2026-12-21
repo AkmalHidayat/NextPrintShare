@@ -1,0 +1,39 @@
+# Dependencies (installed cleanly inside Linux image)
+node_modules
+packages/*/node_modules
+packages/bridge-wasmer/vendor
+packages/bridge-wasmer/.venv
+
+# Secrets and local environment files
+.env
+.env.*
+packages/bridge-wasmer/app.yaml
+
+# Build outputs, installers, and runtime artifacts
+dist
+packages/*/dist
+dist-installer
+packages/*/dist-installer
+packages/host-desktop/bundled
+packages/bridge-wasmer/static_web
+releases
+release-assets
+data
+uploads
+packages/*/data
+packages/*/uploads
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.exe
+*.blockmap
+*.log
+
+# VCS and IDE metadata
+.git
+.github
+.vscode
+.idea
+__pycache__
+*.pyc

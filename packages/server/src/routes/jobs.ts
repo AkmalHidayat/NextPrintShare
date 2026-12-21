@@ -3,7 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { v4 as uuidv4 } from 'uuid';
 import { PrintJobPriority } from '@nextprintshare/common';
-import { ensureFreshQuota, getDatabase } from '../db/index.js';
+import { getDatabase, refundQuotaPages, reserveQuotaPages } from '../db/index.js';
+import { enforceOnlineGuestPolicy, safeComparePin, serializePrintJob } from '../middleware/security.js';
+import { authorizePrintDispatch } from './printers.js';
 import { PrintQueueWorker } from '../services/queue.js';
 import { logAudit } from '../services/audit.js';
 import { eventBus } from '../services/events.js';
@@ -50,12 +52,7 @@ export function registerJobRoutes(app: FastifyInstance, queueWorker: PrintQueueW
       `)
       .all(...params, maxLimit) as any[];
 
-    const jobs = rows.map(row => ({
-      ...row,
-      pin_code: undefined, // Never expose PIN hash/code back in list
-      hasPin: Boolean(row.pin_code),
-      hasFile: Boolean(row.file_path && fs.existsSync(row.file_path))
-    }));
+    const jobs = rows.map(row => serializePrintJob(row));
 
     return {
       success: true,
@@ -81,49 +78,66 @@ export function registerJobRoutes(app: FastifyInstance, queueWorker: PrintQueueW
     }
 
     db.prepare("UPDATE print_jobs SET status = 'cancelled', finished_at = CURRENT_TIMESTAMP WHERE id = ?").run(id);
-    const updated = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id);
+    const updated = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id));
     eventBus.emitEvent('job:updated', updated, job.user_id);
     logAudit({ userId: req.user.id, action: 'job.cancel', details: { jobId: id }, ipAddress: req.ip });
 
     return { success: true, message: 'Job berhasil dibatalkan' };
   });
 
-  app.post('/api/v1/jobs/print/:id/release-pin', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
-    const { id } = req.params;
-    const { pinCode } = (req.body as any) || {};
-    const db = getDatabase();
-    const job = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id) as any;
+  app.post(
+    '/api/v1/jobs/print/:id/release-pin',
+    {
+      preHandler: [(app as any).authenticate, enforceOnlineGuestPolicy],
+      config: {
+        rateLimit: {
+          max: 5,
+          timeWindow: '5 minutes'
+        }
+      }
+    },
+    async (req: any, reply) => {
+      const { id } = req.params;
+      const { pinCode } = (req.body as any) || {};
+      const db = getDatabase();
+      const job = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id) as any;
 
-    if (!job) {
-      return reply.status(404).send({ success: false, message: 'Job tidak ditemukan.' });
+      if (!job) {
+        return reply.status(404).send({ success: false, message: 'Job tidak ditemukan.' });
+      }
+
+      if (req.user.role !== 'admin' && job.user_id !== req.user.id) {
+        return reply.status(403).send({ success: false, message: 'Anda tidak memiliki izin melepas job ini.' });
+      }
+
+      if (job.status !== 'held_for_pin') {
+        return reply.status(400).send({ success: false, message: `Job tidak sedang tertahan PIN (Status: ${job.status}).` });
+      }
+
+      if (job.pin_code && !safeComparePin(String(job.pin_code), String(pinCode || '').trim())) {
+        return reply.status(401).send({ success: false, message: 'Kode PIN salah.' });
+      }
+
+      const needed = (job.copies || 1) * (job.pages_count || 1);
+      const reserved = reserveQuotaPages(job.user_id, needed);
+      if (!reserved.ok) {
+        return reply.status(403).send({ success: false, message: 'Kuota cetak tidak mencukupi untuk melepas job ini.' });
+      }
+
+      const execResult = await queueWorker.enqueueExecution(
+        job.printer_id,
+        job.id,
+        (job.priority as PrintJobPriority) || 'normal',
+        true
+      );
+      if (execResult.success) {
+        logAudit({ userId: req.user.id, action: 'job.release_pin', details: { jobId: id }, ipAddress: req.ip });
+        return { success: true, message: 'Dokumen berhasil dilepas dan dicetak ke printer fisik.', job: execResult.job };
+      }
+
+      return reply.status(500).send({ success: false, message: execResult.message || 'Gagal mencetak' });
     }
-
-    if (req.user.role !== 'admin' && job.user_id !== req.user.id) {
-      return reply.status(403).send({ success: false, message: 'Anda tidak memiliki izin melepas job ini.' });
-    }
-
-    if (job.status !== 'held_for_pin') {
-      return reply.status(400).send({ success: false, message: `Job tidak sedang tertahan PIN (Status: ${job.status}).` });
-    }
-
-    if (job.pin_code && job.pin_code !== String(pinCode || '').trim()) {
-      return reply.status(401).send({ success: false, message: 'Kode PIN salah.' });
-    }
-
-    const quota = ensureFreshQuota(job.user_id);
-    const needed = (job.copies || 1) * (job.pages_count || 1);
-    if (quota && quota.period_type !== 'unlimited' && quota.used_pages + needed > quota.max_pages) {
-      return reply.status(403).send({ success: false, message: 'Kuota cetak tidak mencukupi untuk melepas job ini.' });
-    }
-
-    const execResult = await queueWorker.enqueueExecution(job.printer_id, job.id, (job.priority as PrintJobPriority) || 'normal');
-    if (execResult.success) {
-      logAudit({ userId: req.user.id, action: 'job.release_pin', details: { jobId: id }, ipAddress: req.ip });
-      return { success: true, message: 'Dokumen berhasil dilepas dan dicetak ke printer fisik.', job: execResult.job };
-    }
-
-    return reply.status(500).send({ success: false, message: execResult.message || 'Gagal mencetak' });
-  });
+  );
 
   app.post('/api/v1/jobs/print/:id/approve', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
     if (req.user.role !== 'admin') {
@@ -141,16 +155,21 @@ export function registerJobRoutes(app: FastifyInstance, queueWorker: PrintQueueW
       return reply.status(400).send({ success: false, message: `Job tidak dalam status menunggu persetujuan.` });
     }
 
-    const quota = ensureFreshQuota(job.user_id);
     const needed = (job.copies || 1) * (job.pages_count || 1);
-    if (quota && quota.period_type !== 'unlimited' && quota.used_pages + needed > quota.max_pages) {
+    const reserved = reserveQuotaPages(job.user_id, needed);
+    if (!reserved.ok) {
       return reply.status(403).send({ success: false, message: 'Kuota pengguna tamu tidak mencukupi.' });
     }
 
     db.prepare('UPDATE print_jobs SET approved_by = ? WHERE id = ?').run(req.user.id, id);
     logAudit({ userId: req.user.id, action: 'job.approve', details: { jobId: id, targetUserId: job.user_id }, ipAddress: req.ip });
 
-    const execResult = await queueWorker.enqueueExecution(job.printer_id, job.id, (job.priority as PrintJobPriority) || 'normal');
+    const execResult = await queueWorker.enqueueExecution(
+      job.printer_id,
+      job.id,
+      (job.priority as PrintJobPriority) || 'normal',
+      true
+    );
     if (execResult.success) {
       return { success: true, message: 'Job tamu disetujui dan dicetak.', job: execResult.job };
     }
@@ -174,7 +193,7 @@ export function registerJobRoutes(app: FastifyInstance, queueWorker: PrintQueueW
     db.prepare("UPDATE print_jobs SET status = 'cancelled', error_message = ?, finished_at = CURRENT_TIMESTAMP WHERE id = ?")
       .run(reason || 'Ditolak oleh Admin', id);
 
-    const updated = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id);
+    const updated = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id));
     eventBus.emitEvent('job:updated', updated, job.user_id);
     logAudit({ userId: req.user.id, action: 'job.reject', details: { jobId: id, reason }, ipAddress: req.ip });
 
@@ -193,66 +212,110 @@ export function registerJobRoutes(app: FastifyInstance, queueWorker: PrintQueueW
     }
 
     const db = getDatabase();
+    const existing = db.prepare('SELECT user_id FROM print_jobs WHERE id = ?').get(id) as { user_id?: string } | undefined;
+    if (!existing) {
+      return reply.status(404).send({ success: false, message: 'Job tidak ditemukan.' });
+    }
+
     db.prepare('UPDATE print_jobs SET priority = ? WHERE id = ?').run(priority, id);
-    const updated = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id);
-    eventBus.emitEvent('job:updated', updated);
+    const updated = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id));
+    eventBus.emitEvent('job:updated', updated, existing.user_id);
 
     return { success: true, message: `Prioritas job diubah menjadi '${priority}'.` };
   });
 
-  app.post('/api/v1/jobs/print/:id/retry', { preHandler: [(app as any).authenticate] }, async (req: any, reply) => {
-    const { id } = req.params;
-    const db = getDatabase();
-    const job = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id) as any;
+  app.post(
+    '/api/v1/jobs/print/:id/retry',
+    { preHandler: [(app as any).authenticate, enforceOnlineGuestPolicy] },
+    async (req: any, reply) => {
+      const { id } = req.params;
+      const db = getDatabase();
+      const job = db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(id) as any;
 
-    if (!job) {
-      return reply.status(404).send({ success: false, message: 'Job tidak ditemukan.' });
-    }
-    if (req.user.role !== 'admin' && job.user_id !== req.user.id) {
-      return reply.status(403).send({ success: false, message: 'Tidak memiliki izin mencetak ulang job ini.' });
-    }
-    if (!job.file_path || !fs.existsSync(job.file_path)) {
-      return reply.status(410).send({ success: false, message: 'Berkas sementara sudah dihapus oleh jadwal retensi. Silakan unggah ulang.' });
-    }
+      if (!job) {
+        return reply.status(404).send({ success: false, message: 'Job tidak ditemukan.' });
+      }
+      if (req.user.role !== 'admin' && job.user_id !== req.user.id) {
+        return reply.status(403).send({ success: false, message: 'Tidak memiliki izin mencetak ulang job ini.' });
+      }
+      if (!job.file_path || !fs.existsSync(job.file_path)) {
+        return reply.status(410).send({ success: false, message: 'Berkas sementara sudah dihapus oleh jadwal retensi. Silakan unggah ulang.' });
+      }
 
-    const quota = db.prepare('SELECT * FROM quotas WHERE user_id = ?').get(req.user.id) as any;
-    const needed = (job.copies || 1) * (job.pages_count || 1);
-    if (quota && quota.period_type !== 'unlimited' && quota.used_pages + needed > quota.max_pages) {
-      return reply.status(403).send({ success: false, message: 'Kuota cetak Anda tidak mencukupi untuk mencetak ulang.' });
+      const dbPrinter = db.prepare('SELECT id, is_enabled, display_name FROM printers WHERE id = ?').get(job.printer_id) as any;
+      if (!dbPrinter) {
+        return reply.status(404).send({ success: false, message: 'Printer target tidak ditemukan.' });
+      }
+      const authz = authorizePrintDispatch(req.user, dbPrinter);
+      if (!authz.allowed) {
+        return reply.status(authz.status).send({ success: false, message: authz.message });
+      }
+
+      const needsGuestApproval = req.user.role === 'guest' && authz.settings.requireGuestApproval;
+      const initialStatus = needsGuestApproval ? 'pending_approval' : 'queued';
+      const needed = (job.copies || 1) * (job.pages_count || 1);
+
+      let quotaReserved = false;
+      if (initialStatus === 'queued') {
+        const reserved = reserveQuotaPages(req.user.id, needed);
+        if (!reserved.ok) {
+          return reply.status(403).send({ success: false, message: 'Kuota cetak Anda tidak mencukupi untuk mencetak ulang.' });
+        }
+        quotaReserved = true;
+      }
+
+      const newJobId = `job-${Date.now()}-${uuidv4().slice(0, 8)}`;
+      const newPath = path.join(uploadDir, `${newJobId}.pdf`);
+      try {
+        await fs.promises.copyFile(job.file_path, newPath);
+
+        db.prepare(`
+          INSERT INTO print_jobs (
+            id, user_id, printer_id, file_name, file_path, file_size,
+            pages_count, copies, color_mode, duplex, paper_size, orientation,
+            page_range, scale, priority, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(
+          newJobId,
+          req.user.id,
+          job.printer_id,
+          job.file_name,
+          newPath,
+          job.file_size,
+          job.pages_count,
+          job.copies,
+          job.color_mode,
+          job.duplex,
+          job.paper_size,
+          job.orientation || 'portrait',
+          job.page_range || null,
+          job.scale || 100,
+          req.user.role === 'admin' ? job.priority || 'normal' : 'normal',
+          initialStatus
+        );
+      } catch (err) {
+        if (quotaReserved) refundQuotaPages(req.user.id, needed);
+        try {
+          if (fs.existsSync(newPath)) fs.unlinkSync(newPath);
+        } catch {}
+        throw err;
+      }
+
+      if (initialStatus === 'pending_approval') {
+        const pendingJob = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(newJobId));
+        eventBus.emitEvent('approval:needed', pendingJob, req.user.id);
+        return {
+          success: true,
+          message: 'Permintaan cetak ulang tamu menunggu persetujuan Admin.',
+          job: pendingJob
+        };
+      }
+
+      const execResult = await queueWorker.enqueueExecution(job.printer_id, newJobId, 'normal', quotaReserved);
+      if (execResult.success) {
+        return { success: true, message: 'Dokumen berhasil dicetak ulang.', job: execResult.job };
+      }
+      return reply.status(500).send({ success: false, message: execResult.message || 'Gagal mencetak ulang.' });
     }
-
-    const newJobId = `job-${Date.now()}-${uuidv4().slice(0, 8)}`;
-    const newPath = path.join(uploadDir, `${newJobId}.pdf`);
-    fs.copyFileSync(job.file_path, newPath);
-
-    db.prepare(`
-      INSERT INTO print_jobs (
-        id, user_id, printer_id, file_name, file_path, file_size,
-        pages_count, copies, color_mode, duplex, paper_size, orientation,
-        page_range, scale, priority, status
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued')
-    `).run(
-      newJobId,
-      req.user.id,
-      job.printer_id,
-      job.file_name,
-      newPath,
-      job.file_size,
-      job.pages_count,
-      job.copies,
-      job.color_mode,
-      job.duplex,
-      job.paper_size,
-      job.orientation || 'portrait',
-      job.page_range || null,
-      job.scale || 100,
-      req.user.role === 'admin' ? job.priority || 'normal' : 'normal'
-    );
-
-    const execResult = await queueWorker.enqueueExecution(job.printer_id, newJobId, 'normal');
-    if (execResult.success) {
-      return { success: true, message: 'Dokumen berhasil dicetak ulang.', job: execResult.job };
-    }
-    return reply.status(500).send({ success: false, message: execResult.message || 'Gagal mencetak ulang.' });
-  });
+  );
 }

@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { KeyRound, X } from 'lucide-react';
 import { apiFetch } from '../services/api';
 import { useToast } from './Toast';
+import { useI18n } from '../context/I18nContext';
 
 interface ChangePasswordModalProps {
   onClose: () => void;
@@ -10,6 +11,7 @@ interface ChangePasswordModalProps {
 
 export function ChangePasswordModal({ onClose, onSuccess }: ChangePasswordModalProps) {
   const { showToast } = useToast();
+  const { t } = useI18n();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -56,51 +58,63 @@ export function ChangePasswordModal({ onClose, onSuccess }: ChangePasswordModalP
 
   return (
     <div className="modal-overlay" onClick={onClose}>
-      <div className="card modal-card" onClick={e => e.stopPropagation()}>
+      <div
+        className="card modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="changePwdModalTitle"
+        onClick={e => e.stopPropagation()}
+      >
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
-          <h3 style={{ fontSize: '1.1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
-            <KeyRound size={19} color="var(--primary)" /> Ganti Kata Sandi
+          <h3 id="changePwdModalTitle" style={{ fontSize: '1.1rem', fontWeight: 700, display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+            <KeyRound size={19} color="var(--primary)" aria-hidden="true" /> {t('changePassword')}
           </h3>
-          <button onClick={onClose} className="icon-btn" aria-label="Tutup">
-            <X size={16} />
+          <button type="button" onClick={onClose} className="icon-btn" aria-label={t('close')}>
+            <X size={16} aria-hidden="true" />
           </button>
         </div>
 
         <form onSubmit={handleSubmit}>
           <div className="form-group">
-            <label className="form-label">Kata Sandi Saat Ini</label>
+            <label htmlFor="pwdCurrent" className="form-label">Kata Sandi Saat Ini</label>
             <input
+              id="pwdCurrent"
               type="password"
               className="form-control"
               value={currentPassword}
               onChange={e => setCurrentPassword(e.target.value)}
+              autoComplete="current-password"
               required
             />
           </div>
           <div className="form-group">
-            <label className="form-label">Kata Sandi Baru (min. 6 karakter)</label>
+            <label htmlFor="pwdNew" className="form-label">Kata Sandi Baru (min. 6 karakter)</label>
             <input
+              id="pwdNew"
               type="password"
               className="form-control"
               value={newPassword}
               onChange={e => setNewPassword(e.target.value)}
+              autoComplete="new-password"
               required
             />
           </div>
           <div className="form-group">
-            <label className="form-label">Ulangi Kata Sandi Baru</label>
+            <label htmlFor="pwdConfirm" className="form-label">Ulangi Kata Sandi Baru</label>
             <input
+              id="pwdConfirm"
               type="password"
               className="form-control"
               value={confirmPassword}
               onChange={e => setConfirmPassword(e.target.value)}
+              autoComplete="new-password"
               required
             />
           </div>
 
           <div style={{ display: 'flex', gap: '0.6rem', justifyContent: 'flex-end', marginTop: '1.25rem' }}>
             <button type="button" onClick={onClose} className="btn btn-outline">
-              Batal
+              {t('cancel')}
             </button>
             <button type="submit" disabled={saving} className="btn btn-primary">
               {saving ? 'Menyimpan...' : 'Simpan Sandi'}

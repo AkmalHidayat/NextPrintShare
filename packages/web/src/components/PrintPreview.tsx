@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Eye, FileText, AlertTriangle, Loader2, RefreshCw, ZoomIn, ZoomOut, Maximize2, ChevronLeft, ChevronRight, X } from 'lucide-react';
 import { Quota } from '../types';
 import { useI18n } from '../context/I18nContext';
@@ -11,6 +11,7 @@ interface PrintPreviewProps {
   scale: number;
   copies: number;
   paperSize: string;
+  pageRange?: string;
   quota: Quota | null;
   fileIndex?: number;
   totalFiles?: number;
@@ -35,15 +36,6 @@ function getExt(filename: string): string {
   return idx >= 0 ? filename.slice(idx).toLowerCase() : '';
 }
 
-function sanitizeDocxHtml(rawHtml: string): string {
-  return rawHtml
-    .replace(/<script[\s\S]*?<\/script>/gi, '')
-    .replace(/<iframe[\s\S]*?<\/iframe>/gi, '')
-    .replace(/<object[\s\S]*?<\/object>/gi, '')
-    .replace(/\son[a-z]+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '')
-    .replace(/javascript:/gi, '');
-}
-
 function stripHtmlForPreview(raw: string): string {
   return raw
     .replace(/<script[\s\S]*?<\/script>/gi, '')
@@ -58,6 +50,71 @@ function stripHtmlForPreview(raw: string): string {
     .trim();
 }
 
+function buildSandboxedDocxSrcDoc(htmlBody: string, fontSizeRem: number, isMono: boolean): string {
+  const filterRule = isMono ? 'filter: grayscale(100%);' : '';
+  return `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;" />
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 18px 20px;
+    background: #ffffff;
+    color: #1c1917;
+    font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-size: ${fontSizeRem.toFixed(3)}rem;
+    line-height: 1.55;
+    word-wrap: break-word;
+    ${filterRule}
+  }
+  img { max-width: 100%; height: auto; }
+  table { border-collapse: collapse; width: 100%; margin: 0.5rem 0; }
+  td, th { border: 1px solid #cbd5e1; padding: 4px 7px; text-align: left; }
+</style>
+</head>
+<body>${htmlBody}</body>
+</html>`;
+}
+
+async function estimateLocalPdfPages(file: File): Promise<number> {
+  try {
+    // Read up to 4MB to count /Type /Page markers quickly
+    const slice = file.slice(0, Math.min(file.size, 4 * 1024 * 1024));
+    const buf = await slice.arrayBuffer();
+    const text = new TextDecoder('latin1').decode(buf);
+    const matches = text.match(/\/Type\s*\/Page\b(?!s)/g);
+    if (matches && matches.length > 0) {
+      return matches.length;
+    }
+  } catch {
+    // fallback to 1
+  }
+  return 1;
+}
+
+function countPagesInRange(rangeStr: string | undefined, totalPages: number): number {
+  const cleaned = (rangeStr || '').trim();
+  if (!cleaned) return totalPages;
+  const pages = new Set<number>();
+  for (const part of cleaned.split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const rangeMatch = trimmed.match(/^(\d+)\s*-\s*(\d+)$/);
+    if (rangeMatch) {
+      const start = Math.max(1, parseInt(rangeMatch[1], 10));
+      const end = Math.min(totalPages, parseInt(rangeMatch[2], 10));
+      for (let p = start; p <= end; p++) pages.add(p);
+    } else if (/^\d+$/.test(trimmed)) {
+      const p = parseInt(trimmed, 10);
+      if (p >= 1 && p <= totalPages) pages.add(p);
+    }
+  }
+  return pages.size > 0 ? pages.size : totalPages;
+}
+
 export function PrintPreview({
   file,
   colorMode,
@@ -65,6 +122,7 @@ export function PrintPreview({
   scale,
   copies,
   paperSize,
+  pageRange,
   quota,
   fileIndex = 0,
   totalFiles = 1,
@@ -94,10 +152,22 @@ export function PrintPreview({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [isFullscreen]);
 
+  const fileKind = useMemo(() => {
+    if (!file) return 'none' as const;
+    const ext = getExt(file.name);
+    if (file.type.startsWith('image/') || IMAGE_EXTS.includes(ext)) return 'image' as const;
+    if (ext === '.pdf' || file.type === 'application/pdf') return 'pdf' as const;
+    if (TEXT_EXTS.includes(ext)) return 'text' as const;
+    if (OFFICE_EXTS.includes(ext)) return 'office' as const;
+    return 'unsupported' as const;
+  }, [file]);
+
+  // Effect 1: Local files (image, pdf, text, unsupported) - does NOT re-run on paperSize/orientation changes
   useEffect(() => {
+    if (fileKind === 'office') return;
+
     let cancelled = false;
     let createdUrl = '';
-    const controller = new AbortController();
 
     const revokePrevious = () => {
       if (createdUrl) {
@@ -106,7 +176,7 @@ export function PrintPreview({
       }
     };
 
-    if (!file) {
+    if (!file || fileKind === 'none') {
       setMode('idle');
       setBlobUrl('');
       setTextPreview('');
@@ -119,16 +189,11 @@ export function PrintPreview({
     }
 
     const ext = getExt(file.name);
-    const isImage = file.type.startsWith('image/') || IMAGE_EXTS.includes(ext);
-    const isPdf = ext === '.pdf' || file.type === 'application/pdf';
-    const isText = TEXT_EXTS.includes(ext);
-    const isOffice = OFFICE_EXTS.includes(ext);
-
     setErrorMessage('');
     setEngineNote('');
     setActiveSheetIdx(0);
 
-    if (isImage) {
+    if (fileKind === 'image') {
       createdUrl = URL.createObjectURL(file);
       setBlobUrl(createdUrl);
       setEstimatedPages(1);
@@ -136,15 +201,21 @@ export function PrintPreview({
       return () => revokePrevious();
     }
 
-    if (isPdf) {
+    if (fileKind === 'pdf') {
       createdUrl = URL.createObjectURL(file);
       setBlobUrl(createdUrl);
       setEstimatedPages(1);
       setMode('pdf');
-      return () => revokePrevious();
+      void estimateLocalPdfPages(file).then(count => {
+        if (!cancelled) setEstimatedPages(count);
+      });
+      return () => {
+        cancelled = true;
+        revokePrevious();
+      };
     }
 
-    if (isText) {
+    if (fileKind === 'text') {
       setMode('loading');
       file
         .slice(0, 24000)
@@ -173,6 +244,35 @@ export function PrintPreview({
       };
     }
 
+    setErrorMessage(`Format '${ext || file.name}' belum mendukung pratinjau langsung.`);
+    setMode('error');
+    return () => revokePrevious();
+  }, [file, fileKind, reloadTick]);
+
+  // Effect 2: Office files - debounced server conversion with client fallback
+  useEffect(() => {
+    if (!file || fileKind !== 'office') return;
+
+    let cancelled = false;
+    let createdUrl = '';
+    const controller = new AbortController();
+    const ext = getExt(file.name);
+
+    const revokePrevious = () => {
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+        createdUrl = '';
+      }
+    };
+
+    setErrorMessage('');
+    setEngineNote('');
+    setActiveSheetIdx(0);
+    setMode('loading');
+    setBlobUrl('');
+    setDocxHtml('');
+    setSheets([]);
+
     const runClientFallback = async (reason?: string): Promise<boolean> => {
       if (ext === '.docx') {
         try {
@@ -180,9 +280,9 @@ export function PrintPreview({
           const arrBuf = await file.arrayBuffer();
           const result = await mammoth.convertToHtml({ arrayBuffer: arrBuf });
           if (cancelled) return true;
-          const safe = sanitizeDocxHtml(result.value || '');
-          setDocxHtml(safe || '<p>(Dokumen Word kosong)</p>');
-          setEstimatedPages(Math.max(1, Math.ceil(safe.length / 2600)));
+          const html = result.value || '<p>(Dokumen Word kosong)</p>';
+          setDocxHtml(html);
+          setEstimatedPages(Math.max(1, Math.ceil(html.length / 2600)));
           setEngineNote('Pratinjau cepat browser (DOCX)');
           setMode('docx-html');
           return true;
@@ -225,72 +325,71 @@ export function PrintPreview({
       return false;
     };
 
-    if (isOffice) {
-      setMode('loading');
-      setBlobUrl('');
-      setDocxHtml('');
-      setSheets([]);
+    const debounceTimer = setTimeout(async () => {
+      if (cancelled) return;
+      try {
+        const form = new FormData();
+        form.append('file', file);
+        form.append('options', JSON.stringify({ paperSize, orientation }));
+        const res = await apiFetchRaw('/api/v1/preview', {
+          method: 'POST',
+          body: form,
+          signal: controller.signal
+        });
 
-      const runServerPreview = async () => {
-        try {
-          const form = new FormData();
-          form.append('file', file);
-          form.append('options', JSON.stringify({ paperSize, orientation }));
-          const res = await apiFetchRaw('/api/v1/preview', {
-            method: 'POST',
-            body: form,
-            signal: controller.signal
-          });
+        if (cancelled) return;
 
-          if (cancelled) return;
-
-          if (res.ok && res.blob && res.contentType.includes('application/pdf')) {
-            createdUrl = URL.createObjectURL(res.blob);
-            const pagesHeader = Number(res.headers.get('X-Preview-Pages') || '1');
-            const engineHeader = res.headers.get('X-Preview-Engine') || 'server';
-            setBlobUrl(createdUrl);
-            setEstimatedPages(Number.isFinite(pagesHeader) && pagesHeader > 0 ? pagesHeader : 1);
-            setEngineNote(`Konversi PDF akurat (${engineHeader})`);
-            setMode('pdf');
-            return;
-          }
-
-          const fallbackOk = await runClientFallback(res.json?.message);
-          if (!fallbackOk && !cancelled) {
-            setErrorMessage(
-              res.json?.message || 'PC Host belum memiliki konverter Office untuk mempratinjau berkas ini.'
-            );
-            setMode('error');
-          }
-        } catch (err: any) {
-          if (cancelled || err?.name === 'AbortError') return;
-          const fallbackOk = await runClientFallback();
-          if (!fallbackOk && !cancelled) {
-            setErrorMessage('Gagal menghubungi server untuk pratinjau dokumen.');
-            setMode('error');
-          }
+        if (res.ok && res.blob && res.contentType.includes('application/pdf')) {
+          createdUrl = URL.createObjectURL(res.blob);
+          const pagesHeader = Number(res.headers.get('X-Preview-Pages') || '1');
+          const engineHeader = res.headers.get('X-Preview-Engine') || 'server';
+          setBlobUrl(createdUrl);
+          setEstimatedPages(Number.isFinite(pagesHeader) && pagesHeader > 0 ? pagesHeader : 1);
+          setEngineNote(`Konversi PDF akurat (${engineHeader})`);
+          setMode('pdf');
+          return;
         }
-      };
 
-      void runServerPreview();
-      return () => {
-        cancelled = true;
-        controller.abort();
-        revokePrevious();
-      };
-    }
+        const fallbackOk = await runClientFallback(res.json?.message);
+        if (!fallbackOk && !cancelled) {
+          setErrorMessage(
+            res.json?.message || 'PC Host belum memiliki konverter Office untuk mempratinjau berkas ini.'
+          );
+          setMode('error');
+        }
+      } catch (err: any) {
+        if (cancelled || err?.name === 'AbortError') return;
+        const fallbackOk = await runClientFallback();
+        if (!fallbackOk && !cancelled) {
+          setErrorMessage('Gagal menghubungi server untuk pratinjau dokumen.');
+          setMode('error');
+        }
+      }
+    }, 350);
 
-    setErrorMessage(`Format '${ext || file.name}' belum mendukung pratinjau langsung.`);
-    setMode('error');
-    return () => revokePrevious();
-  }, [file, paperSize, orientation, reloadTick]);
+    return () => {
+      cancelled = true;
+      clearTimeout(debounceTimer);
+      controller.abort();
+      revokePrevious();
+    };
+  }, [file, fileKind, paperSize, orientation, reloadTick]);
 
   const isPortrait = orientation === 'portrait';
   const isMono = colorMode === 'monochrome';
   const scaleFactor = Math.min(Math.max((scale * (previewZoom / 100)) / 100, 0.5), 1.6);
-  const totalEstimatedSheets = estimatedPages * copies;
+  const effectivePages = countPagesInRange(pageRange, estimatedPages);
+  const totalEstimatedSheets = effectivePages * copies;
   const lowQuota = Boolean(file && quota && quota.periodType !== 'unlimited' && quota.remainingPages < totalEstimatedSheets);
   const activeSheet = sheets[activeSheetIdx] || null;
+  const docxSrcDoc = useMemo(
+    () => (mode === 'docx-html' ? buildSandboxedDocxSrcDoc(docxHtml, 0.82 * scaleFactor, isMono) : ''),
+    [mode, docxHtml, scaleFactor, isMono]
+  );
+  const docxFullscreenSrcDoc = useMemo(
+    () => (mode === 'docx-html' ? buildSandboxedDocxSrcDoc(docxHtml, 0.92, isMono) : ''),
+    [mode, docxHtml, isMono]
+  );
 
   if (!file) {
     return (
@@ -460,26 +559,10 @@ export function PrintPreview({
         )}
 
         {mode === 'image' && blobUrl && (
-          <div
-            style={{
-              width: isPortrait ? 240 : 340,
-              height: isPortrait ? 340 : 240,
-              background: '#ffffff',
-              borderRadius: 4,
-              boxShadow: 'var(--shadow-paper)',
-              border: '1px solid var(--border-strong)',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              overflow: 'hidden',
-              padding: 10
-            }}
-          >
+          <div className={`preview-paper-frame ${isPortrait ? 'portrait' : 'landscape'}`}>
             <img
               src={blobUrl}
               alt={`Pratinjau ${file.name}`}
-              width={isPortrait ? 194 : 280}
-              height={isPortrait ? 280 : 194}
               style={{
                 maxWidth: '100%',
                 maxHeight: '100%',
@@ -537,23 +620,19 @@ export function PrintPreview({
         )}
 
         {mode === 'docx-html' && (
-          <div
+          <iframe
+            title={`Pratinjau DOCX ${file.name}`}
+            sandbox=""
+            srcDoc={docxSrcDoc}
             style={{
               width: '100%',
-              maxWidth: isPortrait ? 440 : 580,
-              maxHeight: 380,
+              maxWidth: isPortrait ? 460 : 600,
+              height: 380,
               background: '#ffffff',
-              color: '#1e293b',
               borderRadius: 4,
               border: '1px solid var(--border-strong)',
-              boxShadow: 'var(--shadow-md)',
-              padding: '1.15rem 1.25rem',
-              overflow: 'auto',
-              fontSize: `${0.82 * scaleFactor}rem`,
-              lineHeight: 1.55,
-              filter: isMono ? 'grayscale(100%)' : 'none'
+              boxShadow: 'var(--shadow-md)'
             }}
-            dangerouslySetInnerHTML={{ __html: docxHtml }}
           />
         )}
 
@@ -572,7 +651,7 @@ export function PrintPreview({
                     role="tab"
                     aria-selected={idx === activeSheetIdx}
                     onClick={() => setActiveSheetIdx(idx)}
-                    className={`btn btn-sm ${idx === activeSheetIdx ? 'btn-primary' : ''}`}
+                    className={`btn btn-sm ${idx === activeSheetIdx ? 'btn-primary' : 'btn-outline'}`}
                     style={{ cursor: 'pointer', minHeight: 34 }}
                   >
                     {sh.name}
@@ -642,7 +721,7 @@ export function PrintPreview({
             <button
               type="button"
               onClick={() => setReloadTick(v => v + 1)}
-              className="btn btn-sm"
+              className="btn btn-outline btn-sm"
               style={{ marginTop: '0.85rem', cursor: 'pointer', minHeight: 38 }}
             >
               <RefreshCw size={14} aria-hidden="true" /> Coba Muat Ulang Pratinjau
@@ -665,7 +744,7 @@ export function PrintPreview({
         }}
       >
         <span>
-          Estimasi cetak: <strong>{estimatedPages} hal x {copies} salinan ({totalEstimatedSheets} lembar)</strong> · {(file.size / 1024 / 1024).toFixed(2)} MB
+          Estimasi cetak: <strong>{effectivePages} hal x {copies} salinan ({totalEstimatedSheets} lembar)</strong> · {(file.size / 1024 / 1024).toFixed(2)} MB
         </span>
         {quota && (
           <span>
@@ -698,9 +777,15 @@ export function PrintPreview({
 
       {isFullscreen && (
         <div className="modal-overlay" onClick={() => setIsFullscreen(false)}>
-          <div className="card fullscreen-modal-card" onClick={e => e.stopPropagation()}>
+          <div
+            className="card fullscreen-modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="fullscreenPreviewTitle"
+            onClick={e => e.stopPropagation()}
+          >
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.85rem', paddingBottom: '0.65rem', borderBottom: '1px solid var(--border)', gap: '0.5rem', flexWrap: 'wrap' }}>
-              <div style={{ fontWeight: 700, fontSize: '1rem' }}>{file.name}</div>
+              <div id="fullscreenPreviewTitle" style={{ fontWeight: 700, fontSize: '1rem' }}>{file.name}</div>
               <button type="button" onClick={() => setIsFullscreen(false)} className="icon-btn" aria-label="Tutup layar penuh">
                 <X size={17} aria-hidden="true" />
               </button>
@@ -733,7 +818,12 @@ export function PrintPreview({
             )}
 
             {mode === 'docx-html' && (
-              <div style={{ background: '#ffffff', color: '#1c1917', padding: '1.5rem 2rem', borderRadius: 4, border: '1px solid var(--border-strong)', maxHeight: '76vh', overflow: 'auto', lineHeight: 1.6 }} dangerouslySetInnerHTML={{ __html: docxHtml }} />
+              <iframe
+                title={`Layar Penuh DOCX ${file.name}`}
+                sandbox=""
+                srcDoc={docxFullscreenSrcDoc}
+                style={{ width: '100%', height: '76vh', background: '#ffffff', borderRadius: 4, border: '1px solid var(--border-strong)' }}
+              />
             )}
 
             {mode === 'spreadsheet' && activeSheet && (

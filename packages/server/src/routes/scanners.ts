@@ -5,11 +5,16 @@ import fs from 'node:fs';
 import { PrintJobOptions, ScanJobOptions } from '@nextprintshare/common';
 import { IScannerService } from '../hal/scanners/index.js';
 import { IPrinterService } from '../hal/printers/index.js';
-import { getDatabase } from '../db/index.js';
-import { enforceOnlineGuestPolicy, sanitizeFilename } from '../middleware/security.js';
+import { getDatabase, refundQuotaPages, reserveQuotaPages } from '../db/index.js';
+import {
+  enforceOnlineGuestPolicy,
+  isValidPaperSize,
+  sanitizeFilename,
+  serializePrintJob
+} from '../middleware/security.js';
 import { convertToPdf, mergePdfBuffers } from '../services/converter.js';
 import { PrintQueueWorker } from '../services/queue.js';
-import { ensurePrinterInDb } from './printers.js';
+import { authorizePrintDispatch, ensurePrinterInDb } from './printers.js';
 import { logAudit } from '../services/audit.js';
 import { eventBus } from '../services/events.js';
 
@@ -106,11 +111,17 @@ export function registerScannerRoutes(
       }
 
       const { resolutionDpi, colorMode, outputFormat, source, appendToJobId } = (req.body as any) || {};
+      const parsedDpi = Number(resolutionDpi);
+      const validDpi = [75, 150, 300, 600, 1200].includes(parsedDpi) ? parsedDpi : 300;
+      const validColor = ['color', 'grayscale', 'monochrome'].includes(colorMode) ? colorMode : 'color';
+      const validFormat = ['pdf', 'png', 'jpg'].includes(outputFormat) ? outputFormat : 'pdf';
+      const validSource = source === 'adf' ? 'adf' : 'flatbed';
+
       const scanOptions: ScanJobOptions = {
-        resolutionDpi: resolutionDpi || 300,
-        colorMode: colorMode || 'color',
-        outputFormat: appendToJobId ? 'pdf' : outputFormat || 'pdf',
-        source: source || 'flatbed'
+        resolutionDpi: validDpi,
+        colorMode: validColor,
+        outputFormat: appendToJobId ? 'pdf' : validFormat,
+        source: validSource
       };
 
       const scanResult = await scannerService.scanDocument(scanner.id, scanOptions, scansDir);
@@ -282,58 +293,90 @@ export function registerScannerRoutes(
         return reply.status(404).send({ success: false, message: `Printer '${printerId}' tidak ditemukan.` });
       }
       const dbPrinter = ensurePrinterInDb(printer);
-      if (dbPrinter.is_enabled === 0) {
-        return reply.status(400).send({ success: false, message: `Printer '${printer.displayName}' sedang dinonaktifkan.` });
+      const authz = authorizePrintDispatch(req.user, dbPrinter, printer.displayName);
+      if (!authz.allowed) {
+        return reply.status(authz.status).send({ success: false, message: authz.message });
+      }
+
+      if (options?.paperSize && !isValidPaperSize(options.paperSize)) {
+        return reply.status(400).send({ success: false, message: 'Ukuran kertas tidak valid.' });
       }
 
       const printOptions: PrintJobOptions = {
-        copies: Math.min(Math.max(Number(options?.copies) || 1, 1), 99),
+        copies: Math.min(Math.max(Math.floor(Number(options?.copies) || 1), 1), 99),
         paperSize: options?.paperSize || 'A4',
-        orientation: options?.orientation || 'portrait',
-        colorMode: options?.colorMode || 'color',
-        duplex: options?.duplex || 'simplex',
-        scale: options?.scale || 100
+        orientation: options?.orientation === 'landscape' ? 'landscape' : 'portrait',
+        colorMode: options?.colorMode === 'monochrome' ? 'monochrome' : 'color',
+        duplex:
+          options?.duplex === 'duplex_long' || options?.duplex === 'duplex_short' ? options.duplex : 'simplex',
+        scale: Math.min(Math.max(Number(options?.scale) || 100, 50), 150)
       };
 
-      const scanBuffer = fs.readFileSync(scanJob.file_path);
+      const scanBuffer = await fs.promises.readFile(scanJob.file_path);
       const ext = path.extname(scanJob.file_path).toLowerCase() || `.${scanJob.output_format}`;
       const { pdfBuffer, pagesCount } = await convertToPdf(scanBuffer, ext, uploadDir, {
         paperSize: printOptions.paperSize,
         orientation: printOptions.orientation
       });
 
-      const quota = db.prepare('SELECT * FROM quotas WHERE user_id = ?').get(req.user.id) as any;
+      const needsGuestApproval = req.user.role === 'guest' && authz.settings.requireGuestApproval;
+      const initialStatus = needsGuestApproval ? 'pending_approval' : 'queued';
       const totalNeeded = printOptions.copies * pagesCount;
-      if (quota && quota.period_type !== 'unlimited' && quota.used_pages + totalNeeded > quota.max_pages) {
-        return reply.status(403).send({ success: false, message: 'Kuota cetak Anda tidak mencukupi untuk fotokopi digital.' });
+
+      let quotaReserved = false;
+      if (initialStatus === 'queued') {
+        const reserved = reserveQuotaPages(req.user.id, totalNeeded);
+        if (!reserved.ok) {
+          return reply.status(403).send({ success: false, message: 'Kuota cetak Anda tidak mencukupi untuk fotokopi digital.' });
+        }
+        quotaReserved = true;
       }
 
       const printJobId = `job-${Date.now()}-${uuidv4().slice(0, 8)}`;
       const savedPath = path.join(uploadDir, `${printJobId}.pdf`);
-      fs.writeFileSync(savedPath, pdfBuffer);
+      try {
+        await fs.promises.writeFile(savedPath, pdfBuffer);
 
-      db.prepare(`
-        INSERT INTO print_jobs (
-          id, user_id, printer_id, file_name, file_path, file_size,
-          pages_count, copies, color_mode, duplex, paper_size, orientation, scale, priority, status
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'normal', 'queued')
-      `).run(
-        printJobId,
-        req.user.id,
-        dbPrinter.id,
-        `Fotokopi_${scanJob.id}.pdf`,
-        savedPath,
-        pdfBuffer.length,
-        pagesCount,
-        printOptions.copies,
-        printOptions.colorMode,
-        printOptions.duplex,
-        printOptions.paperSize,
-        printOptions.orientation,
-        printOptions.scale || 100
-      );
+        db.prepare(`
+          INSERT INTO print_jobs (
+            id, user_id, printer_id, file_name, file_path, file_size,
+            pages_count, copies, color_mode, duplex, paper_size, orientation, scale, priority, status
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'normal', ?)
+        `).run(
+          printJobId,
+          req.user.id,
+          dbPrinter.id,
+          `Fotokopi_${scanJob.id}.pdf`,
+          savedPath,
+          pdfBuffer.length,
+          pagesCount,
+          printOptions.copies,
+          printOptions.colorMode,
+          printOptions.duplex,
+          printOptions.paperSize,
+          printOptions.orientation,
+          printOptions.scale || 100,
+          initialStatus
+        );
+      } catch (err) {
+        if (quotaReserved) refundQuotaPages(req.user.id, totalNeeded);
+        try {
+          if (fs.existsSync(savedPath)) fs.unlinkSync(savedPath);
+        } catch {}
+        throw err;
+      }
 
-      const execResult = await queueWorker.enqueueExecution(dbPrinter.id, printJobId, 'normal');
+      if (initialStatus === 'pending_approval') {
+        const pendingJob = serializePrintJob(db.prepare('SELECT * FROM print_jobs WHERE id = ?').get(printJobId));
+        eventBus.emitEvent('approval:needed', pendingJob, req.user.id);
+        return {
+          success: true,
+          message: 'Fotokopi digital tamu menunggu persetujuan Admin sebelum dicetak.',
+          job: pendingJob
+        };
+      }
+
+      const execResult = await queueWorker.enqueueExecution(dbPrinter.id, printJobId, 'normal', quotaReserved);
       if (execResult.success) {
         logAudit({ userId: req.user.id, action: 'scan.photocopy', details: { scanJobId: jobId, printJobId }, ipAddress: req.ip });
         return { success: true, message: `Fotokopi digital berhasil dicetak ke '${printer.displayName}'.`, job: execResult.job };

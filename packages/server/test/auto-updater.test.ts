@@ -2,9 +2,14 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { buildApp } from '../src/app.js';
 import { closeDatabase, initDatabase } from '../src/db/index.js';
 import { HostUpdaterController, HostUpdateState } from '../src/bootstrap.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const serverPkg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../package.json'), 'utf-8'));
+const CURRENT_VERSION: string = serverPkg.version;
 
 describe('System Auto-Update API & Version Sync', () => {
   let tmpDir: string;
@@ -46,14 +51,14 @@ describe('System Auto-Update API & Version Sync', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('melaporkan versi 2.1.0 dan fallback update state saat tanpa Host Desktop wrapper', async () => {
+  it('melaporkan versi package.json saat ini dan fallback update state saat tanpa Host Desktop wrapper', async () => {
     const statusRes = await app.inject({
       method: 'GET',
       url: '/api/v1/system/status',
       headers: { Authorization: `Bearer ${adminToken}` }
     });
     expect(statusRes.statusCode).toBe(200);
-    expect(statusRes.json().system.version).toBe('2.1.0');
+    expect(statusRes.json().system.version).toBe(CURRENT_VERSION);
 
     const updRes = await app.inject({
       method: 'GET',
@@ -62,7 +67,7 @@ describe('System Auto-Update API & Version Sync', () => {
     });
     expect(updRes.statusCode).toBe(200);
     expect(updRes.json().update.supported).toBe(false);
-    expect(updRes.json().update.currentVersion).toBe('2.1.0');
+    expect(updRes.json().update.currentVersion).toBe(CURRENT_VERSION);
   });
 
   it('menolak akses non-admin ke endpoint pembaruan sistem', async () => {

@@ -32,6 +32,7 @@ interface LayoutProps {
   tunnel: TunnelStatus;
   sseConnected: boolean;
   activeQueueCount?: number;
+  appVersion?: string;
   onGeneratePairing: () => void;
   onOpenChangePassword: () => void;
   onLogout: () => void;
@@ -46,6 +47,7 @@ export function Layout({
   tunnel,
   sseConnected,
   activeQueueCount = 0,
+  appVersion = '2.1.0',
   onGeneratePairing,
   onOpenChangePassword,
   onLogout,
@@ -53,7 +55,9 @@ export function Layout({
 }: LayoutProps) {
   const { resolvedTheme, toggleTheme } = useTheme();
   const { lang, toggleLang, t } = useI18n();
-  const [collapsed, setCollapsed] = useState(false);
+  const [collapsed, setCollapsed] = useState<boolean>(() =>
+    typeof window !== 'undefined' && window.matchMedia('(max-width: 1023px) and (min-width: 769px)').matches
+  );
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const mobileMenuBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -107,7 +111,7 @@ export function Layout({
                   <div style={{ fontSize: '1rem', fontWeight: 800, letterSpacing: '-0.02em', lineHeight: 1.15 }}>
                     NextPrintShare
                   </div>
-                  <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>v2.0 Studio</div>
+                  <div style={{ fontSize: '0.72rem', color: 'var(--text-secondary)' }}>v{appVersion}</div>
                 </div>
               )}
             </div>
@@ -120,7 +124,7 @@ export function Layout({
                   mobileMenuBtnRef.current?.focus();
                 }}
                 className="icon-btn"
-                aria-label="Tutup menu"
+                aria-label={t('closeMenu')}
               >
                 <X size={17} aria-hidden="true" />
               </button>
@@ -131,8 +135,8 @@ export function Layout({
                 className="icon-btn"
                 style={{ width: 34, height: 34 }}
                 aria-expanded={!collapsed}
-                aria-label={collapsed ? 'Perluas sidebar' : 'Perkecil sidebar'}
-                title={collapsed ? 'Perluas sidebar' : 'Perkecil sidebar'}
+                aria-label={collapsed ? t('expandSidebar') : t('collapseSidebar')}
+                title={collapsed ? t('expandSidebar') : t('collapseSidebar')}
               >
                 {collapsed ? <PanelLeftOpen size={16} aria-hidden="true" /> : <PanelLeftClose size={16} aria-hidden="true" />}
               </button>
@@ -141,7 +145,7 @@ export function Layout({
 
           <nav aria-label={isMobileDrawer ? 'Menu seluler' : 'Navigasi utama'}>
             <div className="nav-group">
-              {!hideLabels && <div className="nav-group-label sidebar-hide-collapsed">Workspace</div>}
+              {!hideLabels && <div className="nav-group-label sidebar-hide-collapsed">{t('navWorkspace')}</div>}
               {workspaceItems.map(item => (
                 <button
                   key={item.id}
@@ -169,7 +173,7 @@ export function Layout({
 
             {user.role === 'admin' && (
               <div className="nav-group" style={{ marginTop: '0.9rem' }}>
-                {!hideLabels && <div className="nav-group-label sidebar-hide-collapsed">Sistem</div>}
+                {!hideLabels && <div className="nav-group-label sidebar-hide-collapsed">{t('navSystem')}</div>}
                 <button
                   type="button"
                   onClick={() => handleSelectTab('admin')}
@@ -273,7 +277,7 @@ export function Layout({
                 title={t('changePassword')}
               >
                 <KeyRound size={14} aria-hidden="true" />
-                {!hideLabels && <span className="sidebar-hide-collapsed">Sandi</span>}
+                {!hideLabels && <span className="sidebar-hide-collapsed">{t('shortPassword')}</span>}
               </button>
               <button
                 type="button"
@@ -284,7 +288,7 @@ export function Layout({
                 title={t('logout')}
               >
                 <LogOut size={14} aria-hidden="true" />
-                {!hideLabels && <span className="sidebar-hide-collapsed">Keluar</span>}
+                {!hideLabels && <span className="sidebar-hide-collapsed">{t('logout')}</span>}
               </button>
             </div>
           </div>
@@ -306,15 +310,15 @@ export function Layout({
               onClick={() => setMobileDrawerOpen(true)}
               className="btn btn-outline btn-sm mobile-menu-trigger"
               aria-expanded={mobileDrawerOpen}
-              aria-label="Buka menu navigasi"
+              aria-label={t('openNavMenu')}
             >
-              <Menu size={16} aria-hidden="true" /> Menu
+              <Menu size={16} aria-hidden="true" /> {t('menuLabel')}
             </button>
             <h1 className="topbar-title">{activeLabel}</h1>
           </div>
 
           <div className="header-actions">
-            <span className={`badge ${tunnel.enabled ? 'badge-success' : 'badge-neutral'}`}>
+            <span className={`badge topbar-status-badge ${tunnel.enabled ? 'badge-success' : 'badge-neutral'}`}>
               {tunnel.enabled ? <Globe size={13} aria-hidden="true" /> : <Wifi size={13} aria-hidden="true" />}
               {tunnel.enabled ? t('statusOnline') : t('statusLocal')}
             </span>

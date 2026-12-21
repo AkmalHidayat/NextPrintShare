@@ -4,7 +4,15 @@ import os from 'node:os';
 import { FastifyInstance } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { buildApp } from './app.js';
-import { closeDatabase, getDataDir, getDatabase, getHostSettings, initDatabase, saveHostSettings } from './db/index.js';
+import {
+  closeDatabase,
+  getDataDir,
+  getDatabase,
+  getHostSettings,
+  initDatabase,
+  resetStaleProcessingJobs,
+  saveHostSettings
+} from './db/index.js';
 import { startMdnsAnnouncer, stopMdnsAnnouncer } from './discovery/mdns.js';
 import { TunnelManager } from './tunnel/index.js';
 import { eventBus } from './services/events.js';
@@ -110,6 +118,7 @@ export async function startNextPrintShareServer(opts: ServerBootstrapOptions = {
 
   const resolvedDataDir = getDataDir();
   initDatabase(path.join(resolvedDataDir, 'nextprintshare.db'));
+  resetStaleProcessingJobs();
 
   const app = await buildApp({
     uploadDir: path.join(resolvedDataDir, 'uploads')
@@ -151,7 +160,7 @@ export async function startNextPrintShareServer(opts: ServerBootstrapOptions = {
 
   const stop = async () => {
     stopMdnsAnnouncer();
-    TunnelManager.stopTunnel();
+    await TunnelManager.stopTunnelAsync();
     await app.close();
     closeDatabase();
   };
